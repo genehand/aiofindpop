@@ -1,0 +1,95 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aiofindpop"
+version = "0.1.0"
+description = "Async client for FindPop / KBD CL441 curtain lights over the local network"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+keywords = ["findpop", "kbd", "home-assistant", "async", "asyncio"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+]
+dependencies = ["aiohttp>=3.9.0"]
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.13",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+]
+
+[project.urls]
+"Source Code" = "https://github.com/genehand/aiofindpop"
+"Bug Reports" = "https://github.com/genehand/aiofindpop/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["aiofindpop"]
+
+[tool.hatch.build.targets.sdist]
+include = ["aiofindpop", "tests", "LICENSE", "README.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = ["aiohttp.test_utils", "aiohttp.web"]
+ignore_missing_imports = true
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = [
+    "ASYNC", # flake8-async
+    "B",     # flake8-bugbear
+    "D",     # pydocstyle
+    "E",     # pycodestyle errors
+    "F",     # pyflakes
+    "I",     # isort
+    "PERF",  # perflint
+    "PL",    # pylint
+    "PT",    # flake8-pytest-style
+    "RUF",   # ruff specific
+    "SIM",   # flake8-simplify
+    "UP",    # pyupgrade
+    "W",     # pycodestyle warnings
+]
+ignore = [
+    "ASYNC109", # a public timeout argument is part of this library's API
+    "D203",     # conflicts with D211
+    "D213",     # conflicts with D212
+    "PLR0913",  # many arguments: the protocol simply has many
+    "PLR2004",  # magic values are inherent to a wire protocol
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+known-first-party = ["aiofindpop"]
