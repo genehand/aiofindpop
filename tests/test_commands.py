@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import base64
 import json
+import zlib
 
 import pytest
 
 from aiofindpop import commands
-from aiofindpop.const import COLOR_TEMPLATE
+from aiofindpop.const import CANVAS_CELLS, COLOR_TEMPLATE
 
 
 def test_normalize_hex_color() -> None:
@@ -101,11 +102,232 @@ def test_name_command_rejects_non_ascii() -> None:
         commands.name_command("カーテン")
 
 
-def test_pixels_command_wraps_frame() -> None:
-    """A pixel frame is ``base64(type 3 + RGB24)`` inside the effect body."""
-    rgb = bytes([1, 2, 3] * 4)
+def test_pixels_command_uses_type_5_container() -> None:
+    """A pixel frame is a type 5 RGB24 plane carrying the opaque c template."""
+    rgb = bytes([1, 2, 3] * 441)
     body = commands.pixels_command(rgb)
     assert body.startswith(b"/setD?")
     payload = json.loads(body[len(b"/setD?") :])
-    assert base64.b64decode(payload["a"][0]) == bytes([3, 0, 0, 0]) + rgb
-    assert payload["c"] == [[[[0, [0, 1, 2]]], "#ffffff", 0]]
+    assert base64.b64decode(payload["a"][0]) == bytes([5, 1, 2]) + rgb
+    assert payload["c"] == COLOR_TEMPLATE
+    # RGB24 frames carry their own colour: no e wrapper, no slot to race them
+    assert "e" not in payload
+
+
+def test_effect_packet_fields() -> None:
+    """The packet carries mer/d/nd/ns/time/ho/rp as documented in FRAMES.md §4."""
+    rgb = bytes(441 * 3)
+    packet = commands.effect_packet(
+        commands.rgb_container([rgb]), frame_index=3, now=1700000000.5
+    )
+    assert packet["mer"] == [21, 21, 1, 0, 0, 0, 441, 0]
+    assert packet["nd"] == 1
+    assert packet["d"] == (3 << 8) | 1
+    assert packet["ns"] == 300
+    assert packet["time"] == 1700000000
+    assert packet["ho"] == 0
+    assert packet["rp"] is False
+    assert packet["c"] == COLOR_TEMPLATE
+    assert packet["e"] == {"c": [[[[0, [0, 1, 2]]], "#ffffff", 0]]}  # color_slots=True
+    assert packet["a"] == [base64.b64encode(commands.rgb_container([rgb])).decode()]
+    assert "dl" not in packet
+
+
+def test_effect_packet_can_omit_color_slots() -> None:
+    """Mask effects need the e wrapper; RGB24 frames do not and should not send it."""
+    frame = commands.rgb_container([bytes(441 * 3)])
+    assert "e" not in commands.effect_packet(frame, color_slots=False)
+    assert "e" in commands.effect_packet(frame)
+
+
+def test_mask_plane_packs_least_significant_bit_first() -> None:
+    """Verified on the device: LED n is bit (n % 8) of byte (n // 8)."""
+    assert commands.mask_plane([0])[0] == 0x01
+    assert commands.mask_plane([7])[0] == 0x80
+    assert commands.mask_plane([8])[1] == 0x01
+    # index 440 is the last LED of the panel, the last used bit of the last byte
+    plane = commands.mask_plane([440])
+    assert len(plane) == 56
+    assert plane[55] == 0x01
+    assert commands.mask_plane([]) == bytes(56)
+    # a whole row is three bytes, and the row does not spill into the next one
+    row = commands.mask_plane(range(21))
+    assert row[:3] == b"\xff\xff\x1f"
+    assert row[3:] == bytes(53)
+
+
+def test_mask_plane_rejects_out_of_range() -> None:
+    """Indices past the panel are a caller bug, not a silently dropped LED."""
+    with pytest.raises(ValueError, match=r"outside 0\.\.440"):
+        commands.mask_plane([441])
+    with pytest.raises(ValueError, match=r"outside 0\.\.440"):
+        commands.mask_plane([-1])
+
+
+def test_mask_command_single_frame() -> None:
+    """A flat iterable of indices is one still frame."""
+    body = commands.mask_command([0, 21, 220, 440])
+    assert body.startswith(b"/setD?")
+    payload = json.loads(body[len(b"/setD?") :])
+    assert base64.b64decode(payload["a"][0]) == bytes([1, 1, 2]) + commands.mask_plane(
+        [0, 21, 220, 440]
+    )
+    assert payload["nd"] == 1
+    assert payload["c"] == COLOR_TEMPLATE
+
+
+def test_mask_command_animation() -> None:
+    """Several frames share one type 1 container and loop on their own."""
+    body = commands.mask_command([range(21), range(420, 441)])
+    payload = json.loads(body[len(b"/setD?") :])
+    frame = base64.b64decode(payload["a"][0])
+    assert frame[:3] == bytes([1, 2, 2])
+    assert frame[3:] == commands.mask_plane(range(21)) + commands.mask_plane(
+        range(420, 441)
+    )
+    assert payload["nd"] == 2
+    assert payload["d"] == 2
+    assert "dl" not in payload
+
+
+def test_mask_command_validates_frames() -> None:
+    """Frames must be ordered (a set would be packed in a random order)."""
+    with pytest.raises(ValueError, match="ordered iterable"):
+        commands.mask_command({0, 1})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="At least one frame"):
+        commands.mask_command([])
+
+
+def test_pixels_command_supports_animation() -> None:
+    """Several frames share one type 5 container and set nd."""
+    frames = [bytes([255, 0, 0] * 441), bytes([0, 0, 255] * 441)]
+    body = commands.pixels_command(frames, repeat=True)
+    payload = json.loads(body[len(b"/setD?") :])
+    frame = base64.b64decode(payload["a"][0])
+    assert frame[:3] == bytes([5, 2, 2])
+    assert frame[3:] == b"".join(frames)
+    assert payload["nd"] == 2
+    assert payload["d"] == 2
+    assert payload["rp"] is True
+    # dl was tried on the device: every packet carrying it was ignored.
+    assert "dl" not in payload
+
+
+def test_pixels_command_can_target_setdata() -> None:
+    """Both URIs take the same body; only the path differs."""
+    rgb = bytes(441 * 3)
+    assert (
+        commands.pixels_command(rgb)[len(b"/setD?") :]
+        == commands.pixels_command(rgb, setdata=True)[len(b"/setdata?") :]
+    )
+    assert commands.pixels_command(rgb, setdata=True).startswith(b"/setdata?")
+
+
+def test_pixels_command_rejects_wrong_frame_size() -> None:
+    """Frames have to fit the configured panel exactly."""
+    with pytest.raises(ValueError, match="bytes of RGB24 per frame"):
+        commands.pixels_command(bytes(10))
+    with pytest.raises(ValueError, match="bytes of RGB24 per frame"):
+        commands.pixels_command(bytes(441 * 3), width=21, height=42)
+
+
+def test_mask_container_is_type_1() -> None:
+    """Type 1 is ``[1, frameCount, 2]`` plus one packed plane per frame."""
+    plane = bytes([0x80]) + bytes(55)
+    assert commands.mask_container([plane, plane]) == bytes([1, 2, 2]) + plane * 2
+
+
+def test_rgb_container_is_type_5() -> None:
+    """Type 5 is ``[5, frameCount, 2]`` plus RGB24 planes."""
+    frame = bytes(3)
+    assert commands.rgb_container([frame]) == bytes([5, 1, 2]) + frame
+
+
+def test_canvas_container_is_type_3() -> None:
+    """Type 3 is the three step parameters followed by the canvas cells."""
+    cells = bytes(CANVAS_CELLS)
+    assert commands.canvas_container([1, 2, 3], cells) == bytes([3, 1, 2, 3]) + cells
+
+
+def test_canvas_container_validates_steps() -> None:
+    """Exactly three step parameters are allowed."""
+    with pytest.raises(ValueError, match="3 step parameters"):
+        commands.canvas_container([0, 0], b"")
+    with pytest.raises(ValueError, match="must be between 0 and 255"):
+        commands.canvas_container([0, 0, 256], b"")
+
+
+@pytest.mark.parametrize("builder", [commands.mask_container, commands.rgb_container])
+def test_frame_containers_require_frames(builder: object) -> None:
+    """A container without frames would have nd == 0."""
+    with pytest.raises(ValueError, match="between 1 and 255"):
+        builder([])  # type: ignore[operator]
+
+
+@pytest.mark.parametrize("builder", [commands.mask_container, commands.rgb_container])
+def test_frame_containers_cap_at_one_byte(builder: object) -> None:
+    """The count lives in one header byte, so 255 is the last workable frame count."""
+    frame = bytes(3)
+    assert builder([frame] * 255)[1] == 255  # type: ignore[operator]
+    with pytest.raises(ValueError, match="between 1 and 255"):
+        builder([frame] * 256)  # type: ignore[operator]
+
+
+def test_pixels_command_accepts_bytes_like() -> None:
+    """A buffer is one frame, not a sequence of 1323 integers."""
+    expected = commands.pixels_command(bytes(441 * 3))
+    assert commands.pixels_command(bytearray(441 * 3)) == expected
+    assert commands.pixels_command(memoryview(bytes(441 * 3))) == expected
+
+
+def test_compress_uses_zlib_and_length_header() -> None:
+    """``myCompress`` is a length header plus zlib, not raw deflate."""
+    body = b"/setD?" + bytes(400)
+    compressed = commands.compress(body)
+    assert compressed[0] == 0
+    length = int.from_bytes(compressed[1:4], "big")
+    assert length == len(compressed) - 4
+    assert zlib.decompress(compressed[4:]) == body
+
+
+def test_maybe_compress_keeps_the_shorter_form() -> None:
+    """Small bodies stay plain; compressible ones lose the header overhead."""
+    assert commands.maybe_compress(b"/getinfo?") == b"/getinfo?"
+    body = b"/setD?" + bytes(400)
+    assert commands.maybe_compress(body) == commands.compress(body)
+
+
+def test_pixels_command_is_never_compressed() -> None:
+    """A compressed effect body is applied as the template colour and paints nothing.
+
+    Compression itself works (``/getinfo?`` answers normally when wrapped) — it just
+    must not be used for effect bodies, so there is no option to turn it on.
+    """
+    body = commands.pixels_command(bytes(441 * 3))
+    assert body[0] == ord("/")
+
+
+def test_frame_repeat_stretches_animation() -> None:
+    """The device ignores ns and dl, so duplicating frames is how time is stretched."""
+    one, two = bytes(441 * 3), bytes([1] * 441 * 3)
+    body = commands.pixels_command([one, two], frame_repeat=3)
+    payload = json.loads(body[len(b"/setD?") :])
+    frame = base64.b64decode(payload["a"][0])
+    assert frame[:3] == bytes([5, 6, 2])  # 2 frames x 3
+    assert frame[3:] == one * 3 + two * 3
+    assert payload["nd"] == 6
+
+
+def test_frame_repeat_validates() -> None:
+    """Zero would produce an empty container."""
+    with pytest.raises(ValueError, match="frame_repeat must be 1 or more"):
+        commands.mask_command([0], frame_repeat=0)
+
+
+def test_mask_command_frame_repeat() -> None:
+    """Mask frames stretch the same way, which is how an effect is slowed down."""
+    body = commands.mask_command([range(0, 21), range(420, 441)], frame_repeat=2)
+    payload = json.loads(body[len(b"/setD?") :])
+    frame = base64.b64decode(payload["a"][0])
+    assert frame[:3] == bytes([1, 4, 2])
+    assert payload["nd"] == 4

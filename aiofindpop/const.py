@@ -27,6 +27,10 @@ COMMAND_BRIGHTNESS = b"/setb?"
 COMMAND_SENSITIVITY = b"/sets?"
 COMMAND_MIRROR = b"/mirror?"
 COMMAND_NAME = b"/setname?"
+# ``/setdata?`` and ``/setD?`` take an **identical** body; the app picks between them
+# with a boolean argument to ``devChangeExIndex(json, mac, flag)`` (``True`` ->
+# ``/setdata?``, ``False`` -> ``/setD?``). ``/setD?`` is the "live" apply used for
+# drawings, GIFs and single effects, so it is the default for frames.
 COMMAND_COLOR = b"/setdata?"
 COMMAND_EFFECT = b"/setD?"
 COMMAND_CANCEL = b"/canc?"
@@ -44,8 +48,9 @@ POWER_OFF = b"\x00"
 POWER_ON_VALUE = 0
 
 #: Opaque device-side template (the app calls it ``changeColorFormat``).
-#: Base64 of a payload starting with ``6e 2b 51``. Without it the device accepts a
-#: color command, updates ``hexColor``, and never lights the LEDs.
+#: The ``bit`` prefix is a coincidence of this particular blob: every one of them
+#: decodes to ``6e 2b 51 ...``, the magic of a device-side template. Without it the
+#: device accepts a color command, updates ``hexColor``, and never lights the LEDs.
 COLOR_TEMPLATE = (
     "bitREwgirlP73r4ZS914YCzkOKxVuJTMXiJhZyjhJtVCwV4gBjOZzDutYbMzr/036vT13HgmkJoX2HI"
     "Evr92rbb49rWF6HGHvGE+pAI+wO+EmUIidpEJt2S4e2i4Za7lwhMyhc+slCVPXyFcd2WNPj0Dutjf"
@@ -53,6 +58,48 @@ COLOR_TEMPLATE = (
 )
 #: Rows of the 21x21 curtain that the default color slot covers.
 COLOR_ROWS = (0, 1, 2)
+
+
+# Frame containers (``docs/FRAMES.md`` §3). A frame string is ``base64(container)``
+# and the container's first byte is its type.
+
+#: ``myCompress``: ``[0x00, len>>16, len>>8, len]`` + zlib(payload). The device
+#: inflates *any* body whose first byte is ``0x00``, not just ``/ota`` uploads.
+FRAME_TYPE_COMPRESSED = 0
+#: 1-bit planes: ``[1, frameCount, 2]`` then ``frameCount`` x ``ceil(w*h/8)`` bytes.
+#: This is what every bundled example effect uses (masks + colour slots).
+FRAME_TYPE_MASK = 1
+#: Graffiti canvas: ``[3, step0, step1, step2]`` then the canvas cells.
+FRAME_TYPE_CANVAS = 3
+#: Full colour: ``[5, frameCount, 2]`` then ``frameCount`` x ``w*h*3`` RGB24 bytes.
+FRAME_TYPE_RGB = 5
+
+#: First byte of a compressed body. Command strings start with ``/``, so there is
+#: no ambiguity.
+COMPRESSED_PREFIX = FRAME_TYPE_COMPRESSED
+
+#: Cells in the graffiti canvas. The drawing grid is coarser than the panel:
+#: ``addPixel(x, y)`` indexes ``x + y*width`` over 20x18, not 21x21.
+CANVAS_CELLS = 360
+
+#: Panel geometry of the CL441. Other models ship 21x42 and 40x40 masks.
+PANEL_WIDTH = 21
+PANEL_HEIGHT = 21
+DEFAULT_LED_COUNT = 441
+
+#: Per-frame duration the app puts in ``ns``. Every bundled example uses 300.
+#: The firmware ignores it (verified: ``ns`` of 5000 played at the same speed).
+DEFAULT_FRAME_DELAY_MS = 300
+
+#: Interval the firmware actually uses between frames, in ms. Measured on a CL441
+#: (fw 2.1.13): a nine-frame loop took about one second, so ~110 ms per frame, which
+#: is why a two-frame animation reads as a strobe. Neither ``ns`` nor ``dl`` changes
+#: it; repeat each frame to hold it longer.
+FRAME_INTERVAL_MS = 110
+
+#: Largest body the app sends over UDP :8160; anything bigger goes over HTTP.
+#: A 21x21 RGB24 frame is ``3 + 1323 = 1326`` bytes, so frames travel over ``/kbd``.
+UDP_DATA_MAX = 1024
 
 #: UDP port used for discovery. Replies come from this port; data frames use it too.
 DISCOVERY_PORT = 8160

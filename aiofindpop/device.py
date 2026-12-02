@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from aiohttp import ClientSession
@@ -12,6 +12,7 @@ from .connection import FindPopConnection
 from .const import (
     COLOR_ROWS,
     COMMAND_GET_INFO,
+    DEFAULT_FRAME_DELAY_MS,
     DEFAULT_PORT,
     DEFAULT_TIMEOUT,
     INFO_SUCCESS_CODE,
@@ -192,17 +193,73 @@ class FindPopDevice:
         if power_on:
             await self.async_turn_on()
 
-    async def async_set_pixels(self, rgb: bytes, *, colors: Any = None) -> None:
-        """Push a raw RGB24 pixel frame.
+    async def async_set_pixels(
+        self,
+        rgb: bytes | bytearray | memoryview | Sequence[bytes],
+        *,
+        frame_index: int = 0,
+        frame_delay_ms: int = DEFAULT_FRAME_DELAY_MS,
+        frame_repeat: int = 1,
+        repeat: bool = False,
+        setdata: bool = False,
+        power_on: bool = True,
+    ) -> None:
+        """Push raw RGB24 pixel frames.
 
-        ``rgb`` is row-major data, 441 * 3 bytes for the CL441 curtain.
+        ``rgb`` is row-major data, 441 * 3 bytes for the CL441 curtain, or a sequence
+        of frames for an animation. The frames are wrapped in the app's **type 5**
+        container and sent in a full effect packet (``c``/``e``/``a``/``mer``/``d``/
+        ``nd``/``ns``/``time``/``ho``/``rp``), see
+        :func:`~aiofindpop.commands.pixels_command`.
 
-        Warning:
-            Unverified on firmware 2.1.13: the device accepts the command and clears
-            ``hexColor`` but has never been observed to light the strip. See
-            :func:`~aiofindpop.commands.pixels_command`.
+        Verified on firmware 2.1.13: a solid colour panel sent this way lights the
+        strip, and a top-red / bottom-blue frame comes out that way round. Several
+        frames in one call loop on their own; the device paces them at roughly
+        :data:`~aiofindpop.const.FRAME_INTERVAL_MS` and ignores ``ns`` and ``dl``, so
+        ``frame_repeat`` repeats each frame to hold it longer.
         """
-        await self.connection.async_execute(commands.pixels_command(rgb, colors=colors))
+        await self.connection.async_execute(
+            commands.pixels_command(
+                rgb,
+                frame_index=frame_index,
+                frame_delay_ms=frame_delay_ms,
+                frame_repeat=frame_repeat,
+                repeat=repeat,
+                setdata=setdata,
+            )
+        )
+        if power_on:
+            await self.async_turn_on()
+
+    async def async_set_masks(
+        self,
+        masks: Sequence[Iterable[int]] | Iterable[int],
+        *,
+        colors: Any = None,
+        frame_repeat: int = 1,
+        repeat: bool = False,
+        power_on: bool = True,
+    ) -> None:
+        """Light a set of LEDs, or animate several sets, from 1-bit masks.
+
+        Each frame is an iterable of LED indices (``x + y * 21``, top left first) and
+        the device takes its colour from ``colors``, a slot list. One frame is a still
+        image; several loop.
+
+        This is the cheapest way to draw: 56 bytes per frame instead of 1323, which is
+        how the app's own bundled effects are built. See
+        :func:`~aiofindpop.commands.mask_command`.
+
+        ``power_on`` re-asserts power afterwards, since a frame command does not switch
+        the strip on by itself.
+        """
+        await self.connection.async_execute(
+            commands.mask_command(
+                masks, colors=colors, frame_repeat=frame_repeat, repeat=repeat
+            )
+        )
+        if power_on:
+            await self.async_turn_on()
 
     async def async_show_demo(self, show: bool = True) -> None:
         """Show or hide the device's demo/scene overlay."""

@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from aiofindpop import FindPopDevice, FindPopProtocolError
+from aiofindpop import FindPopDevice, FindPopProtocolError, commands
 from aiofindpop.const import COLOR_TEMPLATE
 
 from .conftest import FakeDevice
@@ -157,13 +157,35 @@ async def test_send_playlist_entry(
 
 
 async def test_set_pixels(device: FindPopDevice, fake_device: FakeDevice) -> None:
-    """A pixel frame is base64 of a type 3 header plus RGB24 data."""
+    """A pixel frame is base64 of a type 5 header plus RGB24 data."""
     rgb = bytes([255, 0, 0] * 441)
     await device.async_set_pixels(rgb)
     body = fake_device.commands[0]
     assert body.startswith(b"/setD?")
     payload = json.loads(body[len(b"/setD?") :])
-    assert base64.b64decode(payload["a"][0]) == bytes([3, 0, 0, 0]) + rgb
+    assert base64.b64decode(payload["a"][0]) == bytes([5, 1, 2]) + rgb
+    assert payload["mer"] == [21, 21, 1, 0, 0, 0, 441, 0]
+    assert payload["nd"] == 1
+    # the opaque template is what makes the device render the frames
+    assert payload["c"] == COLOR_TEMPLATE
+    assert "e" not in payload  # RGB frames need no colour slot
+    # /setD? does not switch the strip on, so power is re-asserted
+    assert fake_device.commands[1] == b"/lightp?\x01"
+
+
+async def test_set_masks(device: FindPopDevice, fake_device: FakeDevice) -> None:
+    """Masks are indices, packed LSB first, one plane per frame."""
+    await device.async_set_masks([range(21), range(420, 441)])
+    body = fake_device.commands[0]
+    payload = json.loads(body[len(b"/setD?") :])
+    frame = base64.b64decode(payload["a"][0])
+    assert frame[:3] == bytes([1, 2, 2])
+    assert frame[3:] == commands.mask_plane(range(21)) + commands.mask_plane(
+        range(420, 441)
+    )
+    assert payload["c"] == COLOR_TEMPLATE
+    assert payload["e"] == {"c": [[[[0, [0, 1, 2]]], "#ffffff", 0]]}  # masks use slots
+    assert fake_device.commands[1] == b"/lightp?\x01"
 
 
 async def test_show_demo(device: FindPopDevice, fake_device: FakeDevice) -> None:

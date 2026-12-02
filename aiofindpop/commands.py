@@ -7,10 +7,12 @@ arguments. They are pure functions, so they are cheap to test against captures.
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import json
 import re
+import time
 from typing import Any
+import zlib
 
 from .const import (
     COLOR_ROWS,
@@ -28,6 +30,14 @@ from .const import (
     COMMAND_SHOW_ON,
     COMMAND_TIMER,
     COMMAND_WIFI,
+    COMPRESSED_PREFIX,
+    DEFAULT_FRAME_DELAY_MS,
+    DEFAULT_LED_COUNT,
+    FRAME_TYPE_CANVAS,
+    FRAME_TYPE_MASK,
+    FRAME_TYPE_RGB,
+    PANEL_HEIGHT,
+    PANEL_WIDTH,
     POWER_OFF,
     POWER_ON,
 )
@@ -41,6 +51,24 @@ _ARG_TERMINATOR = b"\x01"
 def _json_bytes(payload: Any) -> bytes:
     """Serialize a payload the way the app does: compact, no spaces."""
     return json.dumps(payload, separators=(",", ":")).encode()
+
+
+def _default_slots() -> list[Any]:
+    """Return the colour slot list the app sends with a frame."""
+    return [[[[0, list(COLOR_ROWS)]], "#ffffff", 0]]
+
+
+def _as_frames(
+    rgb: bytes | bytearray | memoryview | Sequence[bytes],
+) -> list[bytes]:
+    """Return ``rgb`` as a list of frames, accepting a single bytes-like frame.
+
+    ``bytearray`` and ``memoryview`` are one frame, not a sequence of integers: buffers
+    are what a caller naturally has in hand for pixel data.
+    """
+    if isinstance(rgb, (bytes, bytearray, memoryview)):
+        return [bytes(rgb)]
+    return [bytes(frame) for frame in rgb]
 
 
 def _u8(value: int, name: str) -> int:
@@ -198,27 +226,309 @@ def wifi_command(ssid: str, password: str) -> bytes:
     return COMMAND_WIFI + _json_bytes([ssid, password])
 
 
-def pixels_command(
-    rgb: bytes,
-    *,
-    colors: Any = None,
-) -> bytes:
-    """Build a pixel frame command (``/setD?``).
+def compress(data: bytes) -> bytes:
+    """Compress a command body the way the app's ``myCompress`` does.
 
-    ``rgb`` is row-major RGB24 data, 1323 bytes for the 21x21 curtain. The frame is
-    wrapped as ``base64([0x03, 0, 0, 0] + rgb)``.
+    The wire format is a 4 byte big endian length followed by **zlib** data (pako's
+    ``deflate``, i.e. not raw), prefixed with ``0x00`` so the device knows to
+    inflate it::
+
+        [0x00, len>>16, len>>8, len&0xff] + zlib(payload)
+
+    The app compresses ``path + args`` for ``/ota`` and keeps the compressed form for
+    any command when it is shorter than the plain body. The firmware does inflate a
+    body whose first byte is ``0x00``: a compressed ``/getinfo?`` answers normally.
 
     Warning:
-        This path is **unverified** on firmware 2.1.13: the device returns 200 and
-        clears ``hexColor``, but no frame sent this way has been observed to light
-        the strip. The color path needed the opaque template and an ``e`` wrapper;
-        frames probably need an equivalent the app only sends over UDP.
+        Do not compress **effect** bodies. A compressed ``/setD?`` is accepted and then
+        applied as the template's own colour instead of painting frames (verified on fw
+        2.1.13), so :func:`pixels_command` and :func:`mask_command` never do it.
     """
-    frame = bytes((3, 0, 0, 0)) + bytes(rgb)
-    if colors is None:
-        colors = [[[[0, list(COLOR_ROWS)]], "#ffffff", 0]]
-    payload = {
-        "c": colors,
+    payload = zlib.compress(data)
+    if len(payload) > 0xFFFFFF:
+        raise ValueError(f"Compressed body is too large: {len(payload)} bytes")
+    return (
+        bytes(
+            (
+                COMPRESSED_PREFIX,
+                (len(payload) >> 16) & 0xFF,
+                (len(payload) >> 8) & 0xFF,
+                len(payload) & 0xFF,
+            )
+        )
+        + payload
+    )
+
+
+def maybe_compress(data: bytes) -> bytes:
+    """Return ``data`` compressed when that is shorter, otherwise unchanged.
+
+    This is the app's own rule, and it is fine for small commands. Not for effect
+    bodies: see the warning on :func:`compress`.
+    """
+    compressed = compress(data)
+    return compressed if len(compressed) < len(data) else data
+
+
+def _frame_count(frames: Sequence[bytes]) -> int:
+    """Validate a frame count against the header byte the container stores it in.
+
+    Types 1 and 5 keep the count in a single header byte, so 255 is the ceiling even
+    though the packet's ``nd`` field is a wider integer.
+    """
+    count = len(frames)
+    if not 1 <= count <= 0xFF:
+        raise ValueError(f"Frame count must be between 1 and 255, got {count}")
+    return count
+
+
+def mask_container(frames: Sequence[bytes]) -> bytes:
+    """Wrap packed 1-bit planes in a type 1 container.
+
+    ``frames`` are the planes alone: ``ceil(width * height / 8)`` bytes each (56 for
+    the 21x21 panel), row-major with the first LED of each byte in the **least
+    significant bit** — verified on fw 2.1.13, see :func:`mask_plane`. Every bundled
+    example effect ("Ghost", "Draw_*", ...) is this container plus a colour slot
+    list: the device is fed on/off masks and takes its colours from the slots, which
+    is why the bundled effects are so cheap.
+    """
+    return bytes((FRAME_TYPE_MASK, _frame_count(frames), 2)) + b"".join(frames)
+
+
+def mask_plane(indices: Iterable[int], *, led_count: int = DEFAULT_LED_COUNT) -> bytes:
+    """Pack LED indices into one type 1 plane, LSB first.
+
+    The firmware reads a mask byte least-significant bit first, so LED ``n`` is bit
+    ``n % 8`` of byte ``n // 8``. Packing the obvious way round (MSB first) shifts
+    every LED: sending indices ``{0}`` lights LED 7 instead. Verified on fw 2.1.13 by
+    lighting isolated LEDs and reading back where they appeared.
+
+    Indices are row-major with the origin top left, exactly the order
+    :func:`pixels_command` takes its RGB24 data in, and indices beyond ``led_count``
+    are dropped (the last plane byte has 7 unused bits).
+    """
+    plane = bytearray((led_count + 7) // 8)
+    for raw_index in indices:
+        index = int(raw_index)
+        if not 0 <= index < led_count:
+            raise ValueError(f"LED index {index} is outside 0..{led_count - 1}")
+        plane[index // 8] |= 0x01 << (index % 8)
+    return bytes(plane)
+
+
+def rgb_container(frames: Sequence[bytes]) -> bytes:
+    """Wrap row-major RGB24 planes in a type 5 container.
+
+    ``[5, frameCount, 2]`` then ``frameCount`` x ``width * height * 3`` bytes, i.e.
+    1323 bytes per frame for the 21x21 panel. The app's ``rgbToMask()`` accepts only
+    this container (it rejects any other with ``不是rgb``), then bit-packs it into a
+    type 1 mask. Full colour is therefore designed in, not just masks.
+
+    The third header byte is ``2`` in every container the app builds; its meaning is
+    unknown.
+    """
+    return bytes((FRAME_TYPE_RGB, _frame_count(frames), 2)) + b"".join(frames)
+
+
+def canvas_container(steps: Sequence[int], cells: bytes) -> bytes:
+    """Wrap the graffiti canvas in a type 3 container.
+
+    ``[3, step0, step1, step2]`` then the raw canvas. The app's ``drawSource`` sends
+    ``base64([3, ...stepParam, ...drawCanvas])``, where ``stepParam`` is
+    ``drawLists.step_param`` (reset to ``[0, 0, 0]`` on clear) and the canvas is
+    coarse: :data:`~aiofindpop.const.CANVAS_CELLS` cells indexed ``x + y*width``,
+    row-major top-left, not the 441 LEDs of the panel. The cell encoding is not
+    confirmed, so ``cells`` is passed through untouched.
+    """
+    if len(steps) != 3:
+        raise ValueError(f"Expected 3 step parameters, got {len(steps)}")
+    step_bytes = bytes(_u8(step, "step") for step in steps)
+    return bytes((FRAME_TYPE_CANVAS,)) + step_bytes + bytes(cells)
+
+
+def effect_packet(
+    frame: bytes,
+    *,
+    colors: Any = None,
+    width: int = PANEL_WIDTH,
+    height: int = PANEL_HEIGHT,
+    led_count: int = DEFAULT_LED_COUNT,
+    start_x: int = 0,
+    start_y: int = 0,
+    frame_index: int = 0,
+    frame_delay_ms: int = DEFAULT_FRAME_DELAY_MS,
+    repeat: bool = False,
+    color_slots: bool = True,
+    now: float | None = None,
+    tz_hours: int = 0,
+) -> dict[str, Any]:
+    """Build the packet the app's ``getSendParams`` produces (``FRAMES.md`` §4).
+
+    ``frame`` is one container (:func:`rgb_container`, :func:`mask_container` or
+    :func:`canvas_container`) and ``a`` carries it as a single element, which is what
+    one device with one layout needs. ``nd`` is read back out of the container header
+    and ``d`` packs it with the frame index as ``(frame_index << 8) | (nd & 0xff)``;
+    ``mer`` is ``[width, height, 1, start_x, start_y, 0, led_count, 0]``.
+
+    ``c`` is always the opaque :data:`~aiofindpop.const.COLOR_TEMPLATE` blob, which is
+    the shape the colour path uses and, as verified on fw 2.1.13, the **only** shape in
+    which frames render: with a slot list in ``c`` the device accepts the packet and
+    paints nothing. ``color_slots`` adds the ``e`` wrapper that carries ``colors``.
+
+    Slots are only needed by mask effects, which are on/off and take their colour from
+    a slot. RGB24 frames carry their own colour, so they leave ``e`` out: a slot colour
+    can race the frames and leave the panel in the colour path instead.
+
+    There is no ``dl``. Per-frame delays were tried on the device and every packet
+    carrying ``dl`` was accepted and then ignored; frames advance on their own, so a
+    plain packet with ``nd`` frames already loops.
+    """
+    nd = 1
+    if len(frame) >= 2 and frame[0] in (FRAME_TYPE_MASK, FRAME_TYPE_RGB):
+        nd = max(1, frame[1])
+    slots = _default_slots() if colors is None else colors
+    packet: dict[str, Any] = {
+        "c": COLOR_TEMPLATE,
         "a": [base64.b64encode(frame).decode("ascii")],
+        "mer": [
+            int(width),
+            int(height),
+            1,
+            int(start_x),
+            int(start_y),
+            0,
+            int(led_count),
+            0,
+        ],
+        "d": (int(frame_index) << 8) | (nd & 0xFF),
+        "nd": nd,
+        "ns": int(frame_delay_ms),
+        "time": int(time.time() if now is None else now),
+        "ho": int(tz_hours),
+        "rp": bool(repeat),
     }
-    return COMMAND_EFFECT + _json_bytes(payload)
+    if color_slots:
+        packet["e"] = {"c": slots}
+    return packet
+
+
+def pixels_command(
+    rgb: bytes | bytearray | memoryview | Sequence[bytes],
+    *,
+    width: int = PANEL_WIDTH,
+    height: int = PANEL_HEIGHT,
+    led_count: int = DEFAULT_LED_COUNT,
+    frame_index: int = 0,
+    frame_delay_ms: int = DEFAULT_FRAME_DELAY_MS,
+    frame_repeat: int = 1,
+    repeat: bool = False,
+    setdata: bool = False,
+) -> bytes:
+    """Build a per-pixel frame command (``/setD?``).
+
+    ``rgb`` is one frame of row-major RGB24 data, or a sequence of frames for an
+    animation: 1323 bytes per frame for the 21x21 curtain, index ``x + y * 21`` from
+    the top left. The frames go into a **type 5** container (:func:`rgb_container`),
+    the plain RGB24 plane the app's ``rgbToMask`` accepts.
+
+    Verified on firmware 2.1.13: a blue panel sent this way lights the strip blue, and
+    a top-red / bottom-blue frame comes out that way round. What it needs is the packet
+    shape from :func:`effect_packet`: the opaque ``c`` template. Without it the device
+    accepts the body and paints nothing, which is how the earlier "frames do not
+    render" reading came about.
+
+    ``frame_repeat`` is how you slow an animation down: the device advances frames on
+    its own schedule (~110 ms each, see :data:`~aiofindpop.const.FRAME_INTERVAL_MS`)
+    and ignores both ``ns`` and ``dl``, so each frame is repeated that many times
+    instead. ``frame_repeat=9`` is roughly one second per frame.
+
+    ``setdata=True`` sends the byte-identical body to ``/setdata?``: the app picks
+    between the two URIs with a boolean flag and nothing else, so the choice is
+    cosmetic.
+
+    Warning:
+        The body is deliberately never compressed. A ``myCompress`` envelope is
+        inflated by the firmware for other commands (``/getinfo?`` answers normally
+        when compressed), but a compressed effect body is applied as the template's own
+        colour and paints no frames.
+    """
+    frames = _stretch(_as_frames(rgb), frame_repeat)
+    expected = width * height * 3
+    for frame in frames:
+        if len(frame) != expected:
+            raise ValueError(
+                f"Expected {expected} bytes of RGB24 per frame "
+                f"({width}x{height}), got {len(frame)}"
+            )
+    packet = effect_packet(
+        rgb_container(frames),
+        color_slots=False,  # RGB24 frames carry their own colour
+        width=width,
+        height=height,
+        led_count=led_count,
+        frame_index=frame_index,
+        frame_delay_ms=frame_delay_ms,
+        repeat=repeat,
+    )
+    return (COMMAND_COLOR if setdata else COMMAND_EFFECT) + _json_bytes(packet)
+
+
+def _stretch(frames: Sequence[bytes], times: int) -> list[bytes]:
+    """Repeat each frame ``times`` times to stretch a fixed-rate animation.
+
+    The device paces frames itself at a fixed interval and ignores both ``ns`` and
+    ``dl``, so duplicating a frame is the only way to hold it longer on screen.
+    """
+    times = int(times)
+    if times < 1:
+        raise ValueError(f"frame_repeat must be 1 or more, got {times}")
+    return [frame for frame in frames for _ in range(times)]
+
+
+def _mask_frames(masks: Iterable[int] | Sequence[Iterable[int]]) -> list[list[int]]:
+    """Normalize ``masks`` into one list of LED indices per frame."""
+    if isinstance(masks, (set, frozenset)):
+        raise ValueError("A frame is an ordered iterable of indices, not a set")
+    items: list[Any] = list(masks)
+    if not items:
+        raise ValueError("At least one frame is required")
+    if all(isinstance(item, int) for item in items):
+        return [[int(item) for item in items]]  # a flat list of indices is one frame
+    return [[int(index) for index in frame] for frame in items]
+
+
+def mask_command(
+    masks: Iterable[int] | Sequence[Iterable[int]],
+    *,
+    colors: Any = None,
+    led_count: int = DEFAULT_LED_COUNT,
+    frame_repeat: int = 1,
+    repeat: bool = False,
+    setdata: bool = False,
+) -> bytes:
+    """Build a 1-bit mask effect command, the cheap way to drive the panel.
+
+    ``masks`` is one frame or a sequence of frames, each an iterable of LED indices
+    that should be lit (``x + y * 21``, top left first). Frames are packed with
+    :func:`mask_plane`, which is LSB first because that is what the firmware reads,
+    and the device takes the colour from the ``colors`` slot list rather than from
+    the frames.
+
+    A single frame is a still image; several frames loop on their own, so an
+    animation is one command. Verified on fw 2.1.13: two frames alternating the top
+    and bottom rows blink continuously.
+
+    ``frame_repeat`` holds every frame for that many device intervals, which is the
+    only available way to slow an effect down (``ns`` and ``dl`` are ignored). Verified
+    on the device: three steps repeated three times each step through slowly instead of
+    strobing.
+    """
+    frames = _stretch(
+        [mask_plane(frame, led_count=led_count) for frame in _mask_frames(masks)],
+        frame_repeat,
+    )
+    planes = frames
+    packet = effect_packet(
+        mask_container(planes), colors=colors, led_count=led_count, repeat=repeat
+    )
+    return (COMMAND_COLOR if setdata else COMMAND_EFFECT) + _json_bytes(packet)

@@ -77,7 +77,8 @@ Home Assistant libraries. `FindPopDevice` creates and exposes its `connection`.
 | `async_set_timer(on_min, off_min, current_time=0)` | `/settimer?` | 10-byte big-endian payload. |
 | `async_play_pattern(index)` | `/setp?<u16 LE>` | Built-in pattern; re-asserts power. |
 | `async_send_playlist(entry)` | `/setp?<json>` | One playlist entry (the playlist lives in the app). |
-| `async_set_pixels(rgb)` | `/setD?<json>` | **Unverified** |
+| `async_set_masks(masks, *, colors=, frame_repeat=, repeat=, power_on=)` | `/setD?<json>` | LED indices per frame, packed LSB first. **Verified** |
+| `async_set_pixels(rgb_or_frames, *, frame_index=, frame_delay_ms=, frame_repeat=, repeat=, setdata=, power_on=)` | `/setD?<json>` (or `/setdata?`) | Type 5 RGB24 frames. **Verified** |
 | `async_show_demo(bool)` | `/showon?` / `/showoff?` | Demo overlay. |
 | `async_configure_wifi(ssid, password)` | `/configwifi?<json>` | Wi-Fi provisioning. |
 
@@ -94,6 +95,118 @@ for mac, dev in (await async_discover_devices(timeout=2.0)).items():
     print(mac, dev.host)
 ```
 
+## Frames and effects
+
+The device is a **frame sink**, not an effect engine: anything animated is streamed
+to it, and the app's own effects are 1-bit masks plus colour slots. `async_set_masks`
+and `async_set_pixels` are the ready-made paths, and `commands` exposes the containers
+and the packet around them so a bridge can build its own effect.
+
+A frame string is `base64(container)` and the container's first byte is its type:
+
+| Type | Layout | Used for |
+|---|---|---|
+| 0 | `[0x00, len>>16, len>>8, len] + zlib(payload)` | `myCompress`; wraps a *whole command body* |
+| 1 | `[1, frameCount, 2] + frameCount * ceil(w*h/8)` | 1-bit mask animation (every bundled effect); bits are **LSB first** |
+| 3 | `[3, step0, step1, step2] + canvas cells` | graffiti canvas, 360 cells for 21x21 |
+| 5 | `[5, frameCount, 2] + frameCount * w*h*3` | RGB24 animation |
+
+Two ways to paint, both verified on a CL441 (fw 2.1.13):
+
+```python
+from aiofindpop import FindPopDevice
+
+device = FindPopDevice(host, session=session)
+
+# 1-bit masks: 56 bytes per frame, colour comes from a slot. Cheap, and every
+# bundled app effect is built this way. Indices are x + y*21, top left first.
+await device.async_set_masks([range(0, 21), range(420, 441)])  # two rows, blinking
+
+# Full colour: 1323 bytes per frame, index x + y*21.
+rgb = bytes([255, 0, 0] * 441)          # a solid red panel
+await device.async_set_pixels(rgb)      # several frames in one call loop
+
+# Slow it down: the device advances frames at a fixed ~110 ms and ignores ns and dl,
+# so each frame is repeated. 3 steps x 9 repeats = about a second per step.
+await device.async_set_masks(
+    [range(0, 21), range(210, 231), range(420, 441)], frame_repeat=9
+)
+```
+
+The builders behind them are public and pure:
+
+```python
+from aiofindpop import commands
+
+plane = commands.mask_plane([0, 21, 220, 440])  # LED indices -> 56 byte plane
+body = commands.mask_command([range(0, 21), range(420, 441)])  # /setD? body
+body = commands.pixels_command(bytes([255, 0, 0] * 441))       # /setD? body
+packet = commands.effect_packet(commands.mask_container([plane]))
+commands.compress(body)  # [0x00, len…] + zlib; the device inflates it
+commands.maybe_compress(body)  # the app's rule: keep it only when shorter
+```
+
+The byte-level frame notes (containers, `mer`, `d`, the LSB-first mask rule) live in
+the reverse-engineering repo as `findpop-rea/docs/FRAMES.md` §8; this README is the
+summary of what was verified on hardware.
+
+`effect_packet` builds `{c, a, mer, d, nd, ns, time, ho, rp}` plus the `e` wrapper:
+`mer = [w, h, 1, startX, startY, 0, ledCount, 0]`, `d = (frameIndex << 8) | (nd & 0xff)`.
+`/setD?` and `/setdata?` are byte-identical bodies — the app picks between them with
+a boolean (`setdata=True` here).
+
+### Streaming your own frames
+
+The device renders whatever arrives, so a bridge can push frames instead of describing
+an effect. Measured on a CL441: one `POST /kbd` per frame, uncompressed, sustained at
+**~9 fps** (a red bar walking down the panel). That rate is the device's, not the
+network's — the same round trip takes 46-50 ms, so ~20 requests/second are possible, but
+frames land one per ~110 ms interval anyway.
+
+```python
+while streaming:
+    await device.async_set_pixels(frame)                 # plain body, no e wrapper
+    await asyncio.sleep(FRAME_INTERVAL_MS / 1000)
+```
+
+Practical shape for a bridge: 21x21 RGB24, row-major, top-left origin, 1323 bytes of
+payload per frame (2133 bytes as a request). `async_set_pixels` never compresses and
+never sends the `e` slot wrapper — both of those are for the colour/mask paths and both
+cost frames when misapplied.
+
+### Why frames used to look like they did not render
+
+The packet has to carry the **opaque `c` template** (the same blob the colour path
+uses), with the colour slots in `e`. Send the slot list in `c` instead — which is what
+a literal reading of the app's `getSendParams` produces — and the device answers 200,
+switches to image mode (`hexColor: null`) and paints nothing. That is one field apart
+from a packet that works, which is why this looked like a UDP-gated mystery.
+
+Things measured on the device:
+
+* **Mask bits are least-significant first.** LED `n` is bit `n % 8` of byte `n // 8`.
+  Pack the obvious way round and every LED shifts: index 0 lights LED 7, index 21
+  lights LED 18. `commands.mask_plane` packs the way the firmware reads.
+* **`dl` (per-frame delays) makes the device ignore the packet.** Any `dl`, one value
+  or one per frame, is accepted and dark. `ns` is inert too — a nine-frame loop with
+  `ns` left at 300 took about a second, and `ns: 5000` played at the same speed.
+* **The frame interval is the firmware's: ~110 ms** (`FRAME_INTERVAL_MS`). That is why
+  a two-frame animation reads as a strobe. Repeat frames with `frame_repeat` to hold
+  them longer; verified on the device as a slow three-step walk.
+* **A compressed effect body does not render.** `myCompress` is inflated for other
+  commands (a compressed `/getinfo?` answers normally), but a compressed `/setD?` is
+  applied as the template's colour and paints no frames — the library never compresses
+  frames.
+* **`hexColor: null` is image mode, not an error**, and image mode is where frames
+  render. `power` stays `0` while a frame effect runs.
+* **The `e` wrapper is optional and mildly dangerous for RGB frames.** It carries the
+  colour slots and can win the race against a frame, leaving the panel in the template's
+  or the slot's colour. Masks need it (that is where their colour comes from), RGB24
+  frames do not: `async_set_pixels` omits it, `async_set_masks` sends it.
+* **A frame command does not switch the strip on.** With `power: 1` the packet is
+  applied and the panel stays dark, so both helpers re-assert power afterwards
+  (`power_on=True`).
+
 ## Three things that can trip you up
 
 1. **`power` is inverted.** `/getinfo?` reports `power: 0` while the strip is lit and
@@ -101,7 +214,8 @@ for mac, dev in (await async_discover_devices(timeout=2.0)).items():
    `FindPopInfo.is_on`, not `power`.
 2. **`/edit?` does not paint.** It updates the reported `hexColor` and nothing else.
    Only the `/setdata?` body with the opaque `c` template and the `e` color wrapper
-   lights the LEDs. `commands.color_command()` builds exactly that.
+   lights the LEDs. `commands.color_command()` builds exactly that, and frames need
+   the same template.
 3. **Never send a body shorter than 3 bytes.** The firmware drops the TCP connection.
    The library rejects short bodies before they reach the socket.
 
@@ -139,11 +253,16 @@ device = FindPopDevice(host, session=async_get_clientsession(hass))
 
 ## Limitations
 
-* Pixel frames (`/setD?`, color type 5 RGB24) are accepted but have never been
-  observed to light the strip on firmware 2.1.13; something the app only sends over
-  UDP appears to gate rendering. `async_set_pixels` is a starting point, not a
-  supported feature.
-* Playlists are pushed by the app, entry by entry. The device stores no playlist.
+* **An effect's speed is quantised.** The device runs frames at a fixed ~110 ms and
+  ignores `ns` and `dl`, so the only lever is repeating frames (`frame_repeat`): you
+  can slow an effect down, but never speed it past ~9 fps, and durations land on
+  multiples of 110 ms.
+* **The graffiti canvas (type 3) is unverified for rendering.**
+  `commands.canvas_container` builds it, but the cell encoding is unconfirmed and it
+  has never been observed to paint. The mask and RGB24 paths are the verified ones.
+* Playlists are pushed by the app, entry by entry. The device stores no playlist, and
+  the app's batch form (`/setp?` with `a`/`t`/`s`/`d`/`m`) is not exposed here because
+  the meaning of `t`, `s` and `d` is still unconfirmed.
 * No BLE support: the app's BLE side is unencrypted BLUFI, but it is out of scope
   here. Wi-Fi/HTTP is enough for Home Assistant.
 * Timers are sent, not interpreted; the device does not report them back in a form
