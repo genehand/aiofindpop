@@ -85,9 +85,7 @@ async def test_color_command_rejects_bad_hex(
     assert fake_device.commands == []
 
 
-async def test_sensitivity(
-    device: FindPopDevice, fake_device: FakeDevice
-) -> None:
+async def test_sensitivity(device: FindPopDevice, fake_device: FakeDevice) -> None:
     """Sensitivity is clamped and terminated with 0x01."""
     await device.async_set_sensitivity(120)
     assert fake_device.commands == [b"/sets?\x64\x01"]
@@ -112,9 +110,7 @@ async def test_rename_rejects_non_ascii(device: FindPopDevice) -> None:
         await device.async_set_name("カーテン")
 
 
-async def test_cancel_effect(
-    device: FindPopDevice, fake_device: FakeDevice
-) -> None:
+async def test_cancel_effect(device: FindPopDevice, fake_device: FakeDevice) -> None:
     """Cancel takes a boolean byte."""
     await device.async_cancel_effect()
     await device.async_cancel_effect(False)
@@ -124,9 +120,7 @@ async def test_cancel_effect(
 async def test_timer(device: FindPopDevice, fake_device: FakeDevice) -> None:
     """The timer payload is 10 bytes, big endian."""
     await device.async_set_timer(480, 60, 0x01020304)
-    assert fake_device.commands == [
-        b"/settimer?\x01\xe0\x00\x3c\x01\x02\x03\x04"
-    ]
+    assert fake_device.commands == [b"/settimer?\x01\xe0\x00\x3c\x01\x02\x03\x04"]
 
 
 async def test_play_pattern_reasserts_power(
@@ -195,9 +189,7 @@ async def test_show_demo(device: FindPopDevice, fake_device: FakeDevice) -> None
     assert fake_device.commands == [b"/showon?", b"/showoff?"]
 
 
-async def test_configure_wifi(
-    device: FindPopDevice, fake_device: FakeDevice
-) -> None:
+async def test_configure_wifi(device: FindPopDevice, fake_device: FakeDevice) -> None:
     """Wi-Fi provisioning sends a two element JSON array."""
     await device.async_configure_wifi("ssid", "password")
     assert fake_device.commands == [b'/configwifi?["ssid","password"]']

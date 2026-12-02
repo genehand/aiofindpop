@@ -109,9 +109,7 @@ class FindPopDevice:
         Out of range values are clamped. The firmware leaves the strip on, so there
         is no need (and it is wrong) to send a power command afterwards.
         """
-        await self.connection.async_execute(
-            commands.brightness_command(brightness)
-        )
+        await self.connection.async_execute(commands.brightness_command(brightness))
 
     async def async_set_color(
         self,
@@ -133,9 +131,7 @@ class FindPopDevice:
 
     async def async_set_sensitivity(self, sensitivity: int) -> None:
         """Set microphone sensitivity (0-100, clamped)."""
-        await self.connection.async_execute(
-            commands.sensitivity_command(sensitivity)
-        )
+        await self.connection.async_execute(commands.sensitivity_command(sensitivity))
 
     async def async_set_mirror(self, mirror: bool) -> None:
         """Mirror the layout."""
@@ -214,9 +210,14 @@ class FindPopDevice:
 
         Verified on firmware 2.1.13: a solid colour panel sent this way lights the
         strip, and a top-red / bottom-blue frame comes out that way round. Several
-        frames in one call loop on their own; the device paces them at roughly
-        :data:`~aiofindpop.const.FRAME_INTERVAL_MS` and ignores ``ns`` and ``dl``, so
-        ``frame_repeat`` repeats each frame to hold it longer.
+        frames in one call loop on their own, at roughly
+        :data:`~aiofindpop.const.FRAME_INTERVAL_MS` per frame; the device ignores ``ns``
+        and ``dl``, so ``frame_repeat`` repeats each frame to hold it longer.
+
+        Raises:
+            ValueError: If the frames add up to a body over
+                :data:`~aiofindpop.const.MAX_BODY_BYTES`, which the device would accept
+                with ``200 OK`` and then ignore.
         """
         await self.connection.async_execute(
             commands.pixels_command(
@@ -252,6 +253,9 @@ class FindPopDevice:
 
         ``power_on`` re-asserts power afterwards, since a frame command does not switch
         the strip on by itself.
+
+        Raises:
+            ValueError: If ``masks`` is empty, a set, or names an LED outside the panel.
         """
         await self.connection.async_execute(
             commands.mask_command(
@@ -267,6 +271,4 @@ class FindPopDevice:
 
     async def async_configure_wifi(self, ssid: str, password: str) -> None:
         """Provision Wi-Fi credentials over the local network."""
-        await self.connection.async_execute(
-            commands.wifi_command(ssid, password)
-        )
+        await self.connection.async_execute(commands.wifi_command(ssid, password))

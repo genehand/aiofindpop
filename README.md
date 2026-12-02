@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator
 import aiohttp
 from aiofindpop import FindPopConnection, FindPopDevice
 
+
 async def main() -> None:
     async with aiohttp.ClientSession() as session:
         device = FindPopDevice("192.168.1.x", session=session)
@@ -24,6 +25,7 @@ async def main() -> None:
         await device.async_turn_on()
         await device.async_set_color("#1e90ff")
         await device.async_set_brightness(40)
+
 
 asyncio.run(main())
 ```
@@ -123,11 +125,11 @@ device = FindPopDevice(host, session=session)
 await device.async_set_masks([range(0, 21), range(420, 441)])  # two rows, blinking
 
 # Full colour: 1323 bytes per frame, index x + y*21.
-rgb = bytes([255, 0, 0] * 441)          # a solid red panel
-await device.async_set_pixels(rgb)      # several frames in one call loop
+rgb = bytes([255, 0, 0] * 441)  # a solid red panel
+await device.async_set_pixels(rgb)  # several frames in one call loop
 
-# Slow it down: the device advances frames at a fixed ~110 ms and ignores ns and dl,
-# so each frame is repeated. 3 steps x 9 repeats = about a second per step.
+# Slow it down: the device advances frames at a fixed ~45 ms and ignores ns and dl,
+# so each frame is repeated. 3 steps x 9 repeats = about 0.4 s per step.
 await device.async_set_masks(
     [range(0, 21), range(210, 231), range(420, 441)], frame_repeat=9
 )
@@ -140,7 +142,7 @@ from aiofindpop import commands
 
 plane = commands.mask_plane([0, 21, 220, 440])  # LED indices -> 56 byte plane
 body = commands.mask_command([range(0, 21), range(420, 441)])  # /setD? body
-body = commands.pixels_command(bytes([255, 0, 0] * 441))       # /setD? body
+body = commands.pixels_command(bytes([255, 0, 0] * 441))  # /setD? body
 packet = commands.effect_packet(commands.mask_container([plane]))
 commands.compress(body)  # [0x00, len…] + zlib; the device inflates it
 commands.maybe_compress(body)  # the app's rule: keep it only when shorter
@@ -153,20 +155,28 @@ summary of what was verified on hardware.
 `effect_packet` builds `{c, a, mer, d, nd, ns, time, ho, rp}` plus the `e` wrapper:
 `mer = [w, h, 1, startX, startY, 0, ledCount, 0]`, `d = (frameIndex << 8) | (nd & 0xff)`.
 `/setD?` and `/setdata?` are byte-identical bodies — the app picks between them with
-a boolean (`setdata=True` here).
+a boolean (`setdata=True` here). Bodies over 200 KiB never reach the device:
+`pixels_command` and `mask_command` raise `ValueError` first.
 
 ### Streaming your own frames
 
 The device renders whatever arrives, so a bridge can push frames instead of describing
 an effect. Measured on a CL441: one `POST /kbd` per frame, uncompressed, sustained at
-**~9 fps** (a red bar walking down the panel). That rate is the device's, not the
-network's — the same round trip takes 46-50 ms, so ~20 requests/second are possible, but
-frames land one per ~110 ms interval anyway.
+**~9 fps** (a red bar walking down the panel) — that is the device pacing its request
+handler, not the network, since a bare round trip is 46-50 ms.
+
+A **pre-buffered** animation is faster: one packet carrying all the frames runs at
+~45 ms per frame (`FRAME_INTERVAL_MS`), so a 44 frame loop is about two seconds. Push
+frames in one packet when the effect is known ahead of time, and stream only what you
+cannot precompute.
+
+`FRAME_INTERVAL_MS` is the device's rendering interval, not the rate a per-request
+stream reaches: the handler already paces requests at ~110 ms, so sleeping between
+them only makes the loop slower than the ~9 fps it manages on its own.
 
 ```python
 while streaming:
-    await device.async_set_pixels(frame)                 # plain body, no e wrapper
-    await asyncio.sleep(FRAME_INTERVAL_MS / 1000)
+    await device.async_set_pixels(frame)  # plain body, no e wrapper; no sleep
 ```
 
 Practical shape for a bridge: 21x21 RGB24, row-major, top-left origin, 1323 bytes of
@@ -188,15 +198,37 @@ Things measured on the device:
   Pack the obvious way round and every LED shifts: index 0 lights LED 7, index 21
   lights LED 18. `commands.mask_plane` packs the way the firmware reads.
 * **`dl` (per-frame delays) makes the device ignore the packet.** Any `dl`, one value
-  or one per frame, is accepted and dark. `ns` is inert too — a nine-frame loop with
-  `ns` left at 300 took about a second, and `ns: 5000` played at the same speed.
-* **The frame interval is the firmware's: ~110 ms** (`FRAME_INTERVAL_MS`). That is why
-  a two-frame animation reads as a strobe. Repeat frames with `frame_repeat` to hold
-  them longer; verified on the device as a slow three-step walk.
+  or one per frame, is accepted and dark. `ns` is inert too: `ns` of 300 and of 5000
+  play at the same speed. Per-frame timing is the firmware's, not the packet's.
+* **The frame interval is the firmware's: ~45 ms** (`FRAME_INTERVAL_MS`). Measured by
+  timing whole loops on fw 2.1.13: 44 RGB24 frames take about two seconds and a 21
+  frame mask sweep about one, i.e. the same rate for both container types. An earlier
+  round put this at ~110 ms; the loop timing above is the more careful measurement.
+  Repeat frames with `frame_repeat` to hold them longer — verified on the device as a
+  slow three-step walk.
+* **A body over 200 KiB is dropped with `200 OK`.** The firmware accepts the request,
+  answers success, applies nothing, and leaves the previous animation playing, so a
+  too-large effect looks like a packet that does not render. Measured: 115 RGB24
+  frames (203 233 bytes of body) render, 116 (204 997) do not. `pixels_command`
+  raises `ValueError` instead of building one, and `MAX_BODY_BYTES` documents the
+  limit. Mask frames are 56 bytes each, so the whole 255 frame ceiling is nowhere
+  near it.
+* **A mask's colour slot has to cover the panel.** A slot scoped to `[0, 1, 2]` rows
+  (what `COLOR_ROWS` and the colour path use) applies its colour; a narrower slot such
+  as `[0]` is ignored and the device animates its own palette instead, so the effect
+  shows a colour its data does not name. Verified: an all-lit frame with rows
+  `[0, 1, 2]` paints the slot's `#ff00ff`, the same colour on row `[0]` renders green.
 * **A compressed effect body does not render.** `myCompress` is inflated for other
   commands (a compressed `/getinfo?` answers normally), but a compressed `/setD?` is
   applied as the template's colour and paints no frames — the library never compresses
   frames.
+* **The device also takes `POST /kbd` bodies over UDP :8160**, as single datagrams of
+  up to ~1472 bytes (one Ethernet frame): a `/setdata?` colour body sent that way is
+  applied, with no reply, and a 1419 byte effect body is applied while a 1491 byte one
+  is dropped. This library posts over HTTP only; `UDP_DATA_MAX` records the limit.
+* **The app streams one frame per request**, at roughly 90-110 ms each — its Christmas
+  (44 frames) takes ~4 s, the same 44 frames pre-buffered run at ~45 ms each (2 s).
+  That is why the Home Assistant integration vendors `frame_repeat=2`.
 * **`hexColor: null` is image mode, not an error**, and image mode is where frames
   render. `power` stays `0` while a frame effect runs.
 * **The `e` wrapper is optional and mildly dangerous for RGB frames.** It carries the
@@ -253,10 +285,15 @@ device = FindPopDevice(host, session=async_get_clientsession(hass))
 
 ## Limitations
 
-* **An effect's speed is quantised.** The device runs frames at a fixed ~110 ms and
+* **An effect's speed is quantised.** The device runs frames at a fixed ~45 ms and
   ignores `ns` and `dl`, so the only lever is repeating frames (`frame_repeat`): you
-  can slow an effect down, but never speed it past ~9 fps, and durations land on
-  multiples of 110 ms.
+  can slow an effect down, but never speed it past ~22 fps, and durations land on
+  multiples of 45 ms.
+* **One packet holds what fits in 200 KiB.** An RGB24 frame is 1323 bytes of payload
+  plus base64 and JSON overhead, so ~115 frames per `/setD?` body; longer animations
+  have to be streamed (§Streaming your own frames), and `frame_repeat` can push a
+  packet over the limit, which fails loudly in `pixels_command` (and `mask_command`,
+  though 255 mask frames only reach 19 KB).
 * **The graffiti canvas (type 3) is unverified for rendering.**
   `commands.canvas_container` builds it, but the cell encoding is unconfirmed and it
   has never been observed to paint. The mask and RGB24 paths are the verified ones.

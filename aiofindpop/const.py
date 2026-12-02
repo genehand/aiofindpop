@@ -92,14 +92,28 @@ DEFAULT_LED_COUNT = 441
 DEFAULT_FRAME_DELAY_MS = 300
 
 #: Interval the firmware actually uses between frames, in ms. Measured on a CL441
-#: (fw 2.1.13): a nine-frame loop took about one second, so ~110 ms per frame, which
-#: is why a two-frame animation reads as a strobe. Neither ``ns`` nor ``dl`` changes
-#: it; repeat each frame to hold it longer.
-FRAME_INTERVAL_MS = 110
+#: (fw 2.1.13): a 44 frame RGB24 loop takes about two seconds and a 21 frame mask
+#: sweep about one, so ~45 ms per frame for both container types. Neither ``ns`` nor
+#: ``dl`` changes it; repeat each frame to hold it longer, which costs frame budget
+#: (see :data:`MAX_BODY_BYTES`).
+FRAME_INTERVAL_MS = 45
 
-#: Largest body the app sends over UDP :8160; anything bigger goes over HTTP.
-#: A 21x21 RGB24 frame is ``3 + 1323 = 1326`` bytes, so frames travel over ``/kbd``.
-UDP_DATA_MAX = 1024
+#: Largest ``POST /kbd`` body the device applies. A bigger body is answered with
+#: ``200 OK`` and silently ignored, and whatever was already playing keeps playing,
+#: which reads exactly like a rendering bug. Measured on fw 2.1.13 with 21x21 RGB24
+#: frames: 115 frames (203 233 bytes of body) render, 116 (204 997 bytes) do not.
+#: Bodies carry the frame container as base64 inside a JSON packet, so the ceiling is
+#: about 115 RGB24 frames — or 255 mask frames (19 KB), i.e. never for masks.
+MAX_BODY_BYTES = 204_800
+
+#: Largest ``/kbd`` body the device accepts as a single UDP datagram on :8160, which is
+#: one Ethernet frame after the IP and UDP headers. Measured on fw 2.1.13 with mask
+#: effect bodies: 1419 bytes apply, 1491 do not. Bigger bodies go over HTTP.
+#:
+#: The device does take ``/kbd`` bodies over UDP — a colour command sent that way is
+#: applied, with no reply. This library only posts over HTTP for now; the constant is
+#: here so a UDP transport can be written against the measured limit.
+UDP_DATA_MAX = 1472
 
 #: UDP port used for discovery. Replies come from this port; data frames use it too.
 DISCOVERY_PORT = 8160

@@ -9,7 +9,7 @@ import zlib
 import pytest
 
 from aiofindpop import commands
-from aiofindpop.const import CANVAS_CELLS, COLOR_TEMPLATE
+from aiofindpop.const import CANVAS_CELLS, COLOR_TEMPLATE, MAX_BODY_BYTES
 
 
 def test_normalize_hex_color() -> None:
@@ -331,3 +331,21 @@ def test_mask_command_frame_repeat() -> None:
     frame = base64.b64decode(payload["a"][0])
     assert frame[:3] == bytes([1, 4, 2])
     assert payload["nd"] == 4
+
+
+def test_oversized_body_is_refused() -> None:
+    """A body the device would ignore is refused here instead.
+
+    Measured on fw 2.1.13: 115 RGB24 frames render, 116 do not — the firmware answers
+    200 and drops the packet, leaving the previous animation playing.
+    """
+    frame = bytes(441 * 3)
+    commands.pixels_command([frame] * 115)  # 203 233 bytes of body: accepted
+    with pytest.raises(ValueError, match=f"over the {MAX_BODY_BYTES} byte limit"):
+        commands.pixels_command([frame] * 116)
+
+
+def test_mask_frames_never_reach_the_body_limit() -> None:
+    """The whole 255 frame mask ceiling is a fifth of what the device accepts."""
+    bodies = [commands.mask_command([range(21)] * frames) for frames in (1, 0xFF)]
+    assert max(len(body) for body in bodies) < MAX_BODY_BYTES // 4

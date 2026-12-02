@@ -31,9 +31,7 @@ async def test_execute_json_returns_reply(
 
 async def test_base_url(connection: FindPopConnection, client: TestClient) -> None:
     """The base URL points at the fake server and has no trailing slash."""
-    assert connection.base_url == (
-        f"http://{client.server.host}:{client.server.port}"
-    )
+    assert connection.base_url == (f"http://{client.server.host}:{client.server.port}")
 
 
 async def test_ipv6_host_is_bracketed() -> None:
@@ -80,9 +78,7 @@ async def test_non_object_json_reply_raises_protocol_error(
 async def test_unreachable_device_raises_connection_error() -> None:
     """Connecting to nothing raises the library's connection error."""
     async with aiohttp.ClientSession() as session:
-        connection = FindPopConnection(
-            "127.0.0.1", session=session, port=1, timeout=1
-        )
+        connection = FindPopConnection("127.0.0.1", session=session, port=1, timeout=1)
         with pytest.raises(FindPopConnectionError, match="failed"):
             await connection.async_execute(b"/getinfo?")
 
@@ -92,9 +88,7 @@ async def test_commands_are_serialized(
 ) -> None:
     """The ESP32 httpd drops overlapping requests, so the lock must serialize."""
     fake_device.delay = 0.02
-    await asyncio.gather(
-        *(connection.async_execute(b"/getinfo?") for _ in range(5))
-    )
+    await asyncio.gather(*(connection.async_execute(b"/getinfo?") for _ in range(5)))
     assert len(fake_device.commands) == 5
     assert fake_device.max_active == 1
 

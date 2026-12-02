@@ -36,6 +36,7 @@ from .const import (
     FRAME_TYPE_CANVAS,
     FRAME_TYPE_MASK,
     FRAME_TYPE_RGB,
+    MAX_BODY_BYTES,
     PANEL_HEIGHT,
     PANEL_WIDTH,
     POWER_OFF,
@@ -127,9 +128,7 @@ def brightness_command(brightness: int) -> bytes:
 def sensitivity_command(sensitivity: int) -> bytes:
     """Set microphone sensitivity (0-100)."""
     return (
-        COMMAND_SENSITIVITY
-        + bytes([clamp_percentage(sensitivity)])
-        + _ARG_TERMINATOR
+        COMMAND_SENSITIVITY + bytes([clamp_percentage(sensitivity)]) + _ARG_TERMINATOR
     )
 
 
@@ -224,6 +223,22 @@ def show_command(show: bool) -> bytes:
 def wifi_command(ssid: str, password: str) -> bytes:
     """Provision Wi-Fi credentials as a two element JSON array."""
     return COMMAND_WIFI + _json_bytes([ssid, password])
+
+
+def _check_body(body: bytes) -> bytes:
+    """Return ``body``, refusing what the device would silently drop.
+
+    The firmware answers ``200 OK`` to a body over :data:`MAX_BODY_BYTES` and then
+    applies none of it, leaving whatever was playing in place. That is
+    indistinguishable from a packet that does not render, so it is caught here.
+    """
+    if len(body) > MAX_BODY_BYTES:
+        raise ValueError(
+            f"Body is {len(body)} bytes, over the {MAX_BODY_BYTES} byte limit the "
+            "device accepts; it would answer 200 and ignore it, so send fewer frames "
+            "or lower frame_repeat"
+        )
+    return body
 
 
 def compress(data: bytes) -> bytes:
@@ -379,6 +394,12 @@ def effect_packet(
     a slot. RGB24 frames carry their own colour, so they leave ``e`` out: a slot colour
     can race the frames and leave the panel in the colour path instead.
 
+    A slot's row list has to cover the whole panel (``[0, 1, 2]``, the
+    :data:`~aiofindpop.const.COLOR_ROWS` the colour path uses) for the named colour to
+    be used: verified on fw 2.1.13, an all-lit frame with rows ``[0, 1, 2]`` paints the
+    slot's ``#ff00ff``, while a slot scoped to row ``[0]`` leaves the device animating
+    its own palette and the colour is ignored.
+
     There is no ``dl``. Per-frame delays were tried on the device and every packet
     carrying ``dl`` was accepted and then ignored; frames advance on their own, so a
     plain packet with ``nd`` frames already loops.
@@ -438,9 +459,12 @@ def pixels_command(
     render" reading came about.
 
     ``frame_repeat`` is how you slow an animation down: the device advances frames on
-    its own schedule (~110 ms each, see :data:`~aiofindpop.const.FRAME_INTERVAL_MS`)
+    its own schedule (~45 ms each, see :data:`~aiofindpop.const.FRAME_INTERVAL_MS`)
     and ignores both ``ns`` and ``dl``, so each frame is repeated that many times
-    instead. ``frame_repeat=9`` is roughly one second per frame.
+    instead. ``frame_repeat=9`` is roughly 0.4 s per original frame. Repeats are real
+    frames, so they count against the body size the device accepts; a stretched
+    animation that grows past :data:`~aiofindpop.const.MAX_BODY_BYTES` raises here
+    instead of being dropped silently on the wire.
 
     ``setdata=True`` sends the byte-identical body to ``/setdata?``: the app picks
     between the two URIs with a boolean flag and nothing else, so the choice is
@@ -470,14 +494,17 @@ def pixels_command(
         frame_delay_ms=frame_delay_ms,
         repeat=repeat,
     )
-    return (COMMAND_COLOR if setdata else COMMAND_EFFECT) + _json_bytes(packet)
+    return _check_body(
+        (COMMAND_COLOR if setdata else COMMAND_EFFECT) + _json_bytes(packet)
+    )
 
 
 def _stretch(frames: Sequence[bytes], times: int) -> list[bytes]:
     """Repeat each frame ``times`` times to stretch a fixed-rate animation.
 
     The device paces frames itself at a fixed interval and ignores both ``ns`` and
-    ``dl``, so duplicating a frame is the only way to hold it longer on screen.
+    ``dl``, so duplicating a frame is the only way to hold it longer on screen — at
+    the cost of packet size, since every repeat is a frame on the wire.
     """
     times = int(times)
     if times < 1:
@@ -518,10 +545,11 @@ def mask_command(
     animation is one command. Verified on fw 2.1.13: two frames alternating the top
     and bottom rows blink continuously.
 
-    ``frame_repeat`` holds every frame for that many device intervals, which is the
-    only available way to slow an effect down (``ns`` and ``dl`` are ignored). Verified
-    on the device: three steps repeated three times each step through slowly instead of
-    strobing.
+    ``frame_repeat`` holds every frame for that many device intervals of ~45 ms, which
+    is the only available way to slow an effect down (``ns`` and ``dl`` are ignored).
+    Verified on the device: three steps repeated three times each step through slowly
+    instead of strobing. Masks are 56 bytes per frame, so even the 255 frame ceiling
+    stays far below the body size the device accepts.
     """
     frames = _stretch(
         [mask_plane(frame, led_count=led_count) for frame in _mask_frames(masks)],
@@ -531,4 +559,6 @@ def mask_command(
     packet = effect_packet(
         mask_container(planes), colors=colors, led_count=led_count, repeat=repeat
     )
-    return (COMMAND_COLOR if setdata else COMMAND_EFFECT) + _json_bytes(packet)
+    return _check_body(
+        (COMMAND_COLOR if setdata else COMMAND_EFFECT) + _json_bytes(packet)
+    )
