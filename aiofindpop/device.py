@@ -200,6 +200,7 @@ class FindPopDevice:
         frame_hold: int = DEFAULT_FRAME_HOLD,
         repeat: bool = False,
         setdata: bool = False,
+        template: str | None = None,
         power_on: bool = True,
     ) -> None:
         """Push raw RGB24 pixel frames.
@@ -232,6 +233,7 @@ class FindPopDevice:
                 frame_hold=frame_hold,
                 repeat=repeat,
                 setdata=setdata,
+                template=template,
             )
         )
         if power_on:
@@ -245,6 +247,7 @@ class FindPopDevice:
         frame_repeat: int = 1,
         frame_hold: int = DEFAULT_FRAME_HOLD,
         repeat: bool = False,
+        template: str | None = None,
         power_on: bool = True,
     ) -> None:
         """Light a set of LEDs, or animate several sets, from 1-bit masks.
@@ -275,6 +278,7 @@ class FindPopDevice:
                 frame_repeat=frame_repeat,
                 frame_hold=frame_hold,
                 repeat=repeat,
+                template=template,
             )
         )
         if power_on:

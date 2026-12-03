@@ -7,6 +7,7 @@ arguments. They are pure functions, so they are cheap to test against captures.
 from __future__ import annotations
 
 import base64
+import binascii
 from collections.abc import Iterable, Mapping, Sequence
 import json
 import re
@@ -34,6 +35,7 @@ from .const import (
     DEFAULT_FRAME_DELAY_MS,
     DEFAULT_FRAME_HOLD,
     DEFAULT_LED_COUNT,
+    DEVICE_TEMPLATE_MAGIC,
     FRAME_TYPE_CANVAS,
     FRAME_TYPE_MASK,
     FRAME_TYPE_RGB,
@@ -311,6 +313,29 @@ def _frame_hold(hold: int) -> int:
     return value
 
 
+def _template(template: str | None) -> str:
+    """Return the device-side template to send, or the default colour one.
+
+    ``c`` carries a program the device runs itself: the shipped
+    :data:`~aiofindpop.const.COLOR_TEMPLATE` paints a slot one colour, while the
+    vendor's bundled effects carry their own template and get an animated colour
+    out of it. Both decode to the :data:`~aiofindpop.const.DEVICE_TEMPLATE_MAGIC`
+    header, which is what makes them work where a slot list does not.
+    """
+    if template is None:
+        return COLOR_TEMPLATE
+    try:
+        raw = base64.b64decode(template, validate=True)
+    except (binascii.Error, ValueError) as err:
+        raise ValueError(f"Template is not base64: {template[:16]!r}") from err
+    if not raw.startswith(DEVICE_TEMPLATE_MAGIC):
+        raise ValueError(
+            "Template does not start with the device template magic "
+            f"{DEVICE_TEMPLATE_MAGIC!r}: got {raw[:4].hex()}"
+        )
+    return template
+
+
 def mask_container(
     frames: Sequence[bytes], *, frame_hold: int = DEFAULT_FRAME_HOLD
 ) -> bytes:
@@ -395,6 +420,7 @@ def effect_packet(
     frame: bytes,
     *,
     colors: Any = None,
+    template: str | None = None,
     width: int = PANEL_WIDTH,
     height: int = PANEL_HEIGHT,
     led_count: int = DEFAULT_LED_COUNT,
@@ -439,7 +465,7 @@ def effect_packet(
         nd = max(1, frame[1])
     slots = _default_slots() if colors is None else colors
     packet: dict[str, Any] = {
-        "c": COLOR_TEMPLATE,
+        "c": _template(template),
         "a": [base64.b64encode(frame).decode("ascii")],
         "mer": [
             int(width),
@@ -475,6 +501,7 @@ def pixels_command(
     frame_hold: int = DEFAULT_FRAME_HOLD,
     repeat: bool = False,
     setdata: bool = False,
+    template: str | None = None,
 ) -> bytes:
     """Build a per-pixel frame command (``/setD?``).
 
@@ -521,6 +548,7 @@ def pixels_command(
     packet = effect_packet(
         rgb_container(frames, frame_hold=frame_hold),
         color_slots=False,  # RGB24 frames carry their own colour
+        template=template,
         width=width,
         height=height,
         led_count=led_count,
@@ -567,6 +595,7 @@ def mask_command(
     frame_hold: int = DEFAULT_FRAME_HOLD,
     repeat: bool = False,
     setdata: bool = False,
+    template: str | None = None,
 ) -> bytes:
     """Build a 1-bit mask effect command, the cheap way to drive the panel.
 
@@ -595,6 +624,7 @@ def mask_command(
     packet = effect_packet(
         mask_container(planes, frame_hold=frame_hold),
         colors=colors,
+        template=template,
         led_count=led_count,
         repeat=repeat,
     )

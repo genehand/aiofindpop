@@ -59,6 +59,12 @@ COLOR_TEMPLATE = (
 #: Rows of the 21x21 curtain that the default color slot covers.
 COLOR_ROWS = (0, 1, 2)
 
+#: First two bytes of every device-side template, :data:`COLOR_TEMPLATE` included.
+#: The third byte selects the program: ``0x51`` paints the slot's colour (what
+#: :data:`COLOR_TEMPLATE` does), ``0x55`` animates one (the vendor's bundled effects
+#: carry a ``0x55`` template and get per-digit colour changes from it).
+DEVICE_TEMPLATE_MAGIC = b"\x6e\x2b"
+
 
 # Frame containers (``docs/FRAMES.md`` §3). A frame string is ``base64(container)``
 # and the container's first byte is its type.

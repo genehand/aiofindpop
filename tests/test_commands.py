@@ -9,7 +9,12 @@ import zlib
 import pytest
 
 from aiofindpop import commands
-from aiofindpop.const import CANVAS_CELLS, COLOR_TEMPLATE, MAX_BODY_BYTES
+from aiofindpop.const import (
+    CANVAS_CELLS,
+    COLOR_TEMPLATE,
+    DEVICE_TEMPLATE_MAGIC,
+    MAX_BODY_BYTES,
+)
 
 
 def test_normalize_hex_color() -> None:
@@ -381,3 +386,45 @@ def test_mask_frames_never_reach_the_body_limit() -> None:
     """The whole 255 frame mask ceiling is a fifth of what the device accepts."""
     bodies = [commands.mask_command([range(21)] * frames) for frames in (1, 0xFF)]
     assert max(len(body) for body in bodies) < MAX_BODY_BYTES // 4
+
+
+def test_effect_packet_defaults_to_the_colour_template() -> None:
+    """`c` is the shipped colour template unless the caller supplies one."""
+    packet = commands.effect_packet(b"\x01\x01\x02")
+    assert packet["c"] == COLOR_TEMPLATE
+
+
+def test_effect_packet_takes_the_effects_own_template() -> None:
+    """A vendor effect carries its own device-side program in `c`.
+
+    The bundled effects ship a `0x55` template next to their frames and get an
+    animated colour out of it, where `COLOR_TEMPLATE`'s `0x51` paints one flat slot.
+    """
+    bundle = base64.b64encode(DEVICE_TEMPLATE_MAGIC + b"\x55\xa2\x08\x22").decode()
+    packet = commands.effect_packet(b"\x01\x01\x02", template=bundle)
+    assert packet["c"] == bundle
+    assert base64.b64decode(packet["c"]).startswith(DEVICE_TEMPLATE_MAGIC)
+
+
+@pytest.mark.parametrize(
+    ("template", "match"),
+    [
+        ("not base64 !", "not base64"),
+        (base64.b64encode(b"abcd").decode(), "device template magic"),
+    ],
+)
+def test_effect_packet_rejects_a_template_the_device_cannot_run(
+    template: str, match: str
+) -> None:
+    """Anything that is not a `6e2b51` program is refused before the wire."""
+    with pytest.raises(ValueError, match=match):
+        commands.effect_packet(b"\x01\x01\x02", template=template)
+
+
+def test_mask_and_pixels_commands_forward_the_template() -> None:
+    """Both frame builders put the caller's template in `c`."""
+    bundle = base64.b64encode(DEVICE_TEMPLATE_MAGIC + b"\x55").decode()
+    mask_body = commands.mask_command(range(21), template=bundle)
+    pixel_body = commands.pixels_command(bytes(441 * 3), template=bundle)
+    for body in (mask_body, pixel_body):
+        assert json.loads(body[len(b"/setD?") :])["c"] == bundle
