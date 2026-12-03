@@ -232,15 +232,33 @@ def test_pixels_command_rejects_wrong_frame_size() -> None:
 
 
 def test_mask_container_is_type_1() -> None:
-    """Type 1 is ``[1, frameCount, 2]`` plus one packed plane per frame."""
+    """Type 1 is ``[1, frameCount, hold]`` plus one packed plane per frame."""
     plane = bytes([0x80]) + bytes(55)
     assert commands.mask_container([plane, plane]) == bytes([1, 2, 2]) + plane * 2
 
 
 def test_rgb_container_is_type_5() -> None:
-    """Type 5 is ``[5, frameCount, 2]`` plus RGB24 planes."""
+    """Type 5 is ``[5, frameCount, hold]`` plus RGB24 planes."""
     frame = bytes(3)
     assert commands.rgb_container([frame]) == bytes([5, 1, 2]) + frame
+
+
+@pytest.mark.parametrize("builder", [commands.mask_container, commands.rgb_container])
+@pytest.mark.parametrize("hold", [1, 2, 4, 100, 255])
+def test_frame_containers_pass_the_hold_byte(builder: object, hold: int) -> None:
+    """The third header byte is the frame-hold field, passed through verbatim."""
+    frame = bytes(3)
+    container = builder([frame], frame_hold=hold)  # type: ignore[operator]
+    assert container[2] == hold
+    assert container[3:] == frame  # only the speed changes, never the payload
+
+
+@pytest.mark.parametrize("builder", [commands.mask_container, commands.rgb_container])
+@pytest.mark.parametrize("hold", [0, 256, -1])
+def test_frame_containers_validate_the_hold(builder: object, hold: int) -> None:
+    """Zero would be a zero-length frame and the header field is one byte."""
+    with pytest.raises(ValueError, match="Frame hold must be between 1 and 255"):
+        builder([bytes(3)], frame_hold=hold)  # type: ignore[operator]
 
 
 def test_canvas_container_is_type_3() -> None:
@@ -331,6 +349,20 @@ def test_mask_command_frame_repeat() -> None:
     frame = base64.b64decode(payload["a"][0])
     assert frame[:3] == bytes([1, 4, 2])
     assert payload["nd"] == 4
+
+
+def test_mask_command_forwards_frame_hold() -> None:
+    """A vendor effect's own hold reaches the container header unchanged."""
+    body = commands.mask_command([range(0, 21)], frame_hold=4)
+    payload = json.loads(body[len(b"/setD?") :])
+    assert base64.b64decode(payload["a"][0])[:3] == bytes([1, 1, 4])
+
+
+def test_pixels_command_forwards_frame_hold() -> None:
+    """Colour frames are paced by the same header byte, so it forwards too."""
+    body = commands.pixels_command(bytes(441 * 3), frame_hold=8)
+    payload = json.loads(body[len(b"/setD?") :])
+    assert base64.b64decode(payload["a"][0])[:3] == bytes([5, 1, 8])
 
 
 def test_oversized_body_is_refused() -> None:

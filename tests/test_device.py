@@ -182,6 +182,24 @@ async def test_set_masks(device: FindPopDevice, fake_device: FakeDevice) -> None
     assert fake_device.commands[1] == b"/lightp?\x01"
 
 
+async def test_set_masks_passes_frame_hold(
+    device: FindPopDevice, fake_device: FakeDevice
+) -> None:
+    """The hold reaches the wire, so a vendor effect keeps its own speed."""
+    await device.async_set_masks([range(21)], frame_hold=4)
+    payload = json.loads(fake_device.commands[0][len(b"/setD?") :])
+    assert base64.b64decode(payload["a"][0])[:3] == bytes([1, 1, 4])
+
+
+async def test_set_pixels_passes_frame_hold(
+    device: FindPopDevice, fake_device: FakeDevice
+) -> None:
+    """RGB24 containers honour the same pacing byte."""
+    await device.async_set_pixels(bytes(441 * 3), frame_hold=100)
+    payload = json.loads(fake_device.commands[0][len(b"/setD?") :])
+    assert base64.b64decode(payload["a"][0])[:3] == bytes([5, 1, 100])
+
+
 async def test_show_demo(device: FindPopDevice, fake_device: FakeDevice) -> None:
     """The demo overlay has separate show and hide commands."""
     await device.async_show_demo()

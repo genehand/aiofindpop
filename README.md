@@ -79,8 +79,8 @@ Home Assistant libraries. `FindPopDevice` creates and exposes its `connection`.
 | `async_set_timer(on_min, off_min, current_time=0)` | `/settimer?` | 10-byte big-endian payload. |
 | `async_play_pattern(index)` | `/setp?<u16 LE>` | Built-in pattern; re-asserts power. |
 | `async_send_playlist(entry)` | `/setp?<json>` | One playlist entry (the playlist lives in the app). |
-| `async_set_masks(masks, *, colors=, frame_repeat=, repeat=, power_on=)` | `/setD?<json>` | LED indices per frame, packed LSB first. **Verified** |
-| `async_set_pixels(rgb_or_frames, *, frame_index=, frame_delay_ms=, frame_repeat=, repeat=, setdata=, power_on=)` | `/setD?<json>` (or `/setdata?`) | Type 5 RGB24 frames. **Verified** |
+| `async_set_masks(masks, *, colors=, frame_repeat=, frame_hold=, repeat=, power_on=)` | `/setD?<json>` | LED indices per frame, packed LSB first. **Verified** |
+| `async_set_pixels(rgb_or_frames, *, frame_index=, frame_delay_ms=, frame_repeat=, frame_hold=, repeat=, setdata=, power_on=)` | `/setD?<json>` (or `/setdata?`) | Type 5 RGB24 frames. **Verified** |
 | `async_show_demo(bool)` | `/showon?` / `/showoff?` | Demo overlay. |
 | `async_configure_wifi(ssid, password)` | `/configwifi?<json>` | Wi-Fi provisioning. |
 
@@ -109,9 +109,14 @@ A frame string is `base64(container)` and the container's first byte is its type
 | Type | Layout | Used for |
 |---|---|---|
 | 0 | `[0x00, len>>16, len>>8, len] + zlib(payload)` | `myCompress`; wraps a *whole command body* |
-| 1 | `[1, frameCount, 2] + frameCount * ceil(w*h/8)` | 1-bit mask animation (every bundled effect); bits are **LSB first** |
+| 1 | `[1, frameCount, hold] + frameCount * ceil(w*h/8)` | 1-bit mask animation (every bundled effect); bits are **LSB first** |
 | 3 | `[3, step0, step1, step2] + canvas cells` | graffiti canvas, 360 cells for 21x21 |
-| 5 | `[5, frameCount, 2] + frameCount * w*h*3` | RGB24 animation |
+| 5 | `[5, frameCount, hold] + frameCount * w*h*3` | RGB24 animation |
+
+`hold` is the device's pacing field, not a constant: the interval between frames is
+roughly `FRAME_TICK_MS * hold` (~45 ms at the default 2, ~95 ms at 4, ~190 ms at 8),
+and both container types honour it. `frame_hold=` passes a vendor effect's own value
+through; `frame_repeat=` is the blunt alternative that costs a frame per repeat.
 
 Two ways to paint, both verified on a CL441 (fw 2.1.13):
 
@@ -128,10 +133,13 @@ await device.async_set_masks([range(0, 21), range(420, 441)])  # two rows, blink
 rgb = bytes([255, 0, 0] * 441)  # a solid red panel
 await device.async_set_pixels(rgb)  # several frames in one call loop
 
-# Slow it down: the device advances frames at a fixed ~45 ms and ignores ns and dl,
-# so each frame is repeated. 3 steps x 9 repeats = about 0.4 s per step.
+# Slow it down: the third header byte is the frame-hold field, so a hold of 4 halves
+# the speed at no extra cost. frame_repeat=3 also works, but costs three frames a step.
 await device.async_set_masks(
-    [range(0, 21), range(210, 231), range(420, 441)], frame_repeat=9
+    [range(0, 21), range(210, 231), range(420, 441)], frame_hold=4
+)
+await device.async_set_masks(
+    [range(0, 21), range(210, 231), range(420, 441)], frame_repeat=3
 )
 ```
 
@@ -166,9 +174,10 @@ an effect. Measured on a CL441: one `POST /kbd` per frame, uncompressed, sustain
 handler, not the network, since a bare round trip is 46-50 ms.
 
 A **pre-buffered** animation is faster: one packet carrying all the frames runs at
-~45 ms per frame (`FRAME_INTERVAL_MS`), so a 44 frame loop is about two seconds. Push
-frames in one packet when the effect is known ahead of time, and stream only what you
-cannot precompute.
+~45 ms per frame at the default hold (`FRAME_INTERVAL_MS`), so a 44 frame loop is about
+two seconds; raise `frame_hold` to slow that down without spending frames. Push frames
+in one packet when the effect is known ahead of time, and stream only what you cannot
+precompute.
 
 `FRAME_INTERVAL_MS` is the device's rendering interval, not the rate a per-request
 stream reaches: the handler already paces requests at ~110 ms, so sleeping between
@@ -200,12 +209,13 @@ Things measured on the device:
 * **`dl` (per-frame delays) makes the device ignore the packet.** Any `dl`, one value
   or one per frame, is accepted and dark. `ns` is inert too: `ns` of 300 and of 5000
   play at the same speed. Per-frame timing is the firmware's, not the packet's.
-* **The frame interval is the firmware's: ~45 ms** (`FRAME_INTERVAL_MS`). Measured by
-  timing whole loops on fw 2.1.13: 44 RGB24 frames take about two seconds and a 21
-  frame mask sweep about one, i.e. the same rate for both container types. An earlier
-  round put this at ~110 ms; the loop timing above is the more careful measurement.
-  Repeat frames with `frame_repeat` to hold them longer — verified on the device as a
-  slow three-step walk.
+* **The frame interval is the firmware's, and the third header byte scales it.** Both
+  container types honour the byte, measured by timing whole loops on fw 2.1.13: ~52 ms
+  per frame at a hold of 2, ~92-98 ms at 4 and ~185-195 ms at 8, linear over that range
+  (`FRAME_TICK_MS` = ~23 ms per count, ±10 %). `ns` and `dl` are ignored, so `frame_hold`
+  is the cheap way to set an effect's speed and `frame_repeat` the blunt one, at a frame
+  per repeat on the wire. Vendor effects carry their own hold (2, 4, 100 or 1); copy it
+  through rather than flattening it to the default.
 * **A body over 200 KiB is dropped with `200 OK`.** The firmware accepts the request,
   answers success, applies nothing, and leaves the previous animation playing, so a
   too-large effect looks like a packet that does not render. Measured: 115 RGB24
@@ -226,9 +236,9 @@ Things measured on the device:
   up to ~1472 bytes (one Ethernet frame): a `/setdata?` colour body sent that way is
   applied, with no reply, and a 1419 byte effect body is applied while a 1491 byte one
   is dropped. This library posts over HTTP only; `UDP_DATA_MAX` records the limit.
-* **The app streams one frame per request**, at roughly 90-110 ms each — its Christmas
-  (44 frames) takes ~4 s, the same 44 frames pre-buffered run at ~45 ms each (2 s).
-  That is why the Home Assistant integration vendors `frame_repeat=2`.
+* **The app sends one packet per effect, not one frame per request**, and the packet
+  carries the effect's own hold. An earlier round read the app's ~4 s Christmas as
+  per-frame streaming at 90-110 ms; it is a pacing field, not a transport.
 * **`hexColor: null` is image mode, not an error**, and image mode is where frames
   render. `power` stays `0` while a frame effect runs.
 * **The `e` wrapper is optional and mildly dangerous for RGB frames.** It carries the
@@ -285,10 +295,11 @@ device = FindPopDevice(host, session=async_get_clientsession(hass))
 
 ## Limitations
 
-* **An effect's speed is quantised.** The device runs frames at a fixed ~45 ms and
-  ignores `ns` and `dl`, so the only lever is repeating frames (`frame_repeat`): you
-  can slow an effect down, but never speed it past ~22 fps, and durations land on
-  multiples of 45 ms.
+* **An effect's speed is quantised.** The device runs frames at ~23 ms times the
+  container's hold byte and ignores `ns` and `dl`, so speed is set by `frame_hold`:
+  a hold of 1 plays at ~22 fps, 2 at ~45 ms per frame, 4 at ~95 ms. `frame_repeat`
+  stretches further but costs a frame per repeat; durations always land on multiples
+  of the interval the hold selects.
 * **One packet holds what fits in 200 KiB.** An RGB24 frame is 1323 bytes of payload
   plus base64 and JSON overhead, so ~115 frames per `/setD?` body; longer animations
   have to be streamed (§Streaming your own frames), and `frame_repeat` can push a

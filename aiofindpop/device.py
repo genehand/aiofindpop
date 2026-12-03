@@ -13,6 +13,7 @@ from .const import (
     COLOR_ROWS,
     COMMAND_GET_INFO,
     DEFAULT_FRAME_DELAY_MS,
+    DEFAULT_FRAME_HOLD,
     DEFAULT_PORT,
     DEFAULT_TIMEOUT,
     INFO_SUCCESS_CODE,
@@ -196,6 +197,7 @@ class FindPopDevice:
         frame_index: int = 0,
         frame_delay_ms: int = DEFAULT_FRAME_DELAY_MS,
         frame_repeat: int = 1,
+        frame_hold: int = DEFAULT_FRAME_HOLD,
         repeat: bool = False,
         setdata: bool = False,
         power_on: bool = True,
@@ -210,9 +212,11 @@ class FindPopDevice:
 
         Verified on firmware 2.1.13: a solid colour panel sent this way lights the
         strip, and a top-red / bottom-blue frame comes out that way round. Several
-        frames in one call loop on their own, at roughly
-        :data:`~aiofindpop.const.FRAME_INTERVAL_MS` per frame; the device ignores ``ns``
-        and ``dl``, so ``frame_repeat`` repeats each frame to hold it longer.
+        frames in one call loop on their own, and ``frame_hold`` sets the pace: the
+        interval is roughly :data:`~aiofindpop.const.FRAME_TICK_MS` times that byte
+        (2 ≈ 45 ms, 4 ≈ 95 ms). The device ignores ``ns`` and ``dl``, so
+        ``frame_repeat`` is only for stretching further, at a frame per repeat on the
+        wire.
 
         Raises:
             ValueError: If the frames add up to a body over
@@ -225,6 +229,7 @@ class FindPopDevice:
                 frame_index=frame_index,
                 frame_delay_ms=frame_delay_ms,
                 frame_repeat=frame_repeat,
+                frame_hold=frame_hold,
                 repeat=repeat,
                 setdata=setdata,
             )
@@ -238,6 +243,7 @@ class FindPopDevice:
         *,
         colors: Any = None,
         frame_repeat: int = 1,
+        frame_hold: int = DEFAULT_FRAME_HOLD,
         repeat: bool = False,
         power_on: bool = True,
     ) -> None:
@@ -247,6 +253,11 @@ class FindPopDevice:
         the device takes its colour from ``colors``, a slot list. One frame is a still
         image; several loop.
 
+        ``frame_hold`` sets the pace: the interval is roughly
+        :data:`~aiofindpop.const.FRAME_TICK_MS` times that byte (2 ≈ 45 ms, 4 ≈ 95 ms),
+        and the vendor's effects advertise their own value there, so pass it through
+        when replaying one. ``frame_repeat`` stretches a frame further at a frame per
+        repeat on the wire.
         This is the cheapest way to draw: 56 bytes per frame instead of 1323, which is
         how the app's own bundled effects are built. See
         :func:`~aiofindpop.commands.mask_command`.
@@ -259,7 +270,11 @@ class FindPopDevice:
         """
         await self.connection.async_execute(
             commands.mask_command(
-                masks, colors=colors, frame_repeat=frame_repeat, repeat=repeat
+                masks,
+                colors=colors,
+                frame_repeat=frame_repeat,
+                frame_hold=frame_hold,
+                repeat=repeat,
             )
         )
         if power_on:

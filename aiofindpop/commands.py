@@ -32,6 +32,7 @@ from .const import (
     COMMAND_WIFI,
     COMPRESSED_PREFIX,
     DEFAULT_FRAME_DELAY_MS,
+    DEFAULT_FRAME_HOLD,
     DEFAULT_LED_COUNT,
     FRAME_TYPE_CANVAS,
     FRAME_TYPE_MASK,
@@ -297,7 +298,22 @@ def _frame_count(frames: Sequence[bytes]) -> int:
     return count
 
 
-def mask_container(frames: Sequence[bytes]) -> bytes:
+def _frame_hold(hold: int) -> int:
+    """Validate the third header byte, the device's frame-hold field.
+
+    The byte scales the interval between frames (``docs/TIMING.md``), so it is a real
+    setting rather than the constant ``2`` earlier rounds assumed; ``0`` would ask for
+    a zero-length frame and the header has one byte per field.
+    """
+    value = int(hold)
+    if not 1 <= value <= 0xFF:
+        raise ValueError(f"Frame hold must be between 1 and 255, got {value}")
+    return value
+
+
+def mask_container(
+    frames: Sequence[bytes], *, frame_hold: int = DEFAULT_FRAME_HOLD
+) -> bytes:
     """Wrap packed 1-bit planes in a type 1 container.
 
     ``frames`` are the planes alone: ``ceil(width * height / 8)`` bytes each (56 for
@@ -306,8 +322,17 @@ def mask_container(frames: Sequence[bytes]) -> bytes:
     example effect ("Ghost", "Draw_*", ...) is this container plus a colour slot
     list: the device is fed on/off masks and takes its colours from the slots, which
     is why the bundled effects are so cheap.
+
+    ``frame_hold`` is the container's third byte, the device's pacing field: the
+    interval between frames is roughly :data:`~aiofindpop.const.FRAME_TICK_MS` times
+    it, so the default of 2 plays at ~45 ms per frame and 4 at ~95 ms. Vendor effects
+    carry their own value (2, 4, 100 or 1) and the app copies it through from the
+    asset rather than inventing one — pass it on the same way to keep an effect's
+    speed.
     """
-    return bytes((FRAME_TYPE_MASK, _frame_count(frames), 2)) + b"".join(frames)
+    return bytes(
+        (FRAME_TYPE_MASK, _frame_count(frames), _frame_hold(frame_hold))
+    ) + b"".join(frames)
 
 
 def mask_plane(indices: Iterable[int], *, led_count: int = DEFAULT_LED_COUNT) -> bytes:
@@ -331,18 +356,23 @@ def mask_plane(indices: Iterable[int], *, led_count: int = DEFAULT_LED_COUNT) ->
     return bytes(plane)
 
 
-def rgb_container(frames: Sequence[bytes]) -> bytes:
+def rgb_container(
+    frames: Sequence[bytes], *, frame_hold: int = DEFAULT_FRAME_HOLD
+) -> bytes:
     """Wrap row-major RGB24 planes in a type 5 container.
 
-    ``[5, frameCount, 2]`` then ``frameCount`` x ``width * height * 3`` bytes, i.e.
+    ``[5, frameCount, hold]`` then ``frameCount`` x ``width * height * 3`` bytes, i.e.
     1323 bytes per frame for the 21x21 panel. The app's ``rgbToMask()`` accepts only
     this container (it rejects any other with ``不是rgb``), then bit-packs it into a
     type 1 mask. Full colour is therefore designed in, not just masks.
 
-    The third header byte is ``2`` in every container the app builds; its meaning is
-    unknown.
+    ``frame_hold`` is the container's third byte, the frame-hold field, and it paces
+    both container types: measured on fw 2.1.13 at ~52 ms per frame for a hold of 2,
+    ~92-98 ms for 4 and ~185-195 ms for 8 (``docs/TIMING.md``).
     """
-    return bytes((FRAME_TYPE_RGB, _frame_count(frames), 2)) + b"".join(frames)
+    return bytes(
+        (FRAME_TYPE_RGB, _frame_count(frames), _frame_hold(frame_hold))
+    ) + b"".join(frames)
 
 
 def canvas_container(steps: Sequence[int], cells: bytes) -> bytes:
@@ -442,6 +472,7 @@ def pixels_command(
     frame_index: int = 0,
     frame_delay_ms: int = DEFAULT_FRAME_DELAY_MS,
     frame_repeat: int = 1,
+    frame_hold: int = DEFAULT_FRAME_HOLD,
     repeat: bool = False,
     setdata: bool = False,
 ) -> bytes:
@@ -458,13 +489,16 @@ def pixels_command(
     accepts the body and paints nothing, which is how the earlier "frames do not
     render" reading came about.
 
-    ``frame_repeat`` is how you slow an animation down: the device advances frames on
-    its own schedule (~45 ms each, see :data:`~aiofindpop.const.FRAME_INTERVAL_MS`)
-    and ignores both ``ns`` and ``dl``, so each frame is repeated that many times
-    instead. ``frame_repeat=9`` is roughly 0.4 s per original frame. Repeats are real
-    frames, so they count against the body size the device accepts; a stretched
-    animation that grows past :data:`~aiofindpop.const.MAX_BODY_BYTES` raises here
-    instead of being dropped silently on the wire.
+    ``frame_hold`` is the container's third byte and the real speed control: the
+    device plays frames at roughly :data:`~aiofindpop.const.FRAME_TICK_MS` times it
+    (2 ≈ 45 ms, 4 ≈ 95 ms), and the vendor's own effects advertise their value there.
+
+    ``frame_repeat`` duplicates each frame to stretch an animation further, costing a
+    frame on the wire per repeat; it is not how speed is normally set. The device
+    ignores both ``ns`` and ``dl``, so raising ``frame_hold`` is the cheap lever.
+    Repeats are real frames, so they count against the body size the device accepts; a
+    stretched animation that grows past :data:`~aiofindpop.const.MAX_BODY_BYTES`
+    raises here instead of being dropped silently on the wire.
 
     ``setdata=True`` sends the byte-identical body to ``/setdata?``: the app picks
     between the two URIs with a boolean flag and nothing else, so the choice is
@@ -485,7 +519,7 @@ def pixels_command(
                 f"({width}x{height}), got {len(frame)}"
             )
     packet = effect_packet(
-        rgb_container(frames),
+        rgb_container(frames, frame_hold=frame_hold),
         color_slots=False,  # RGB24 frames carry their own colour
         width=width,
         height=height,
@@ -502,9 +536,9 @@ def pixels_command(
 def _stretch(frames: Sequence[bytes], times: int) -> list[bytes]:
     """Repeat each frame ``times`` times to stretch a fixed-rate animation.
 
-    The device paces frames itself at a fixed interval and ignores both ``ns`` and
-    ``dl``, so duplicating a frame is the only way to hold it longer on screen — at
-    the cost of packet size, since every repeat is a frame on the wire.
+    The device paces frames from the container's hold byte, so this is the second
+    lever, not the first: it holds a frame longer at the cost of packet size, since
+    every repeat is a frame on the wire.
     """
     times = int(times)
     if times < 1:
@@ -530,6 +564,7 @@ def mask_command(
     colors: Any = None,
     led_count: int = DEFAULT_LED_COUNT,
     frame_repeat: int = 1,
+    frame_hold: int = DEFAULT_FRAME_HOLD,
     repeat: bool = False,
     setdata: bool = False,
 ) -> bytes:
@@ -545,11 +580,12 @@ def mask_command(
     animation is one command. Verified on fw 2.1.13: two frames alternating the top
     and bottom rows blink continuously.
 
-    ``frame_repeat`` holds every frame for that many device intervals of ~45 ms, which
-    is the only available way to slow an effect down (``ns`` and ``dl`` are ignored).
-    Verified on the device: three steps repeated three times each step through slowly
-    instead of strobing. Masks are 56 bytes per frame, so even the 255 frame ceiling
-    stays far below the body size the device accepts.
+    ``frame_hold`` is the container's third byte, the device's pacing field, and is
+    how an effect's speed is set: the interval is roughly
+    :data:`~aiofindpop.const.FRAME_TICK_MS` times it (2 ≈ 45 ms, 4 ≈ 95 ms).
+    ``frame_repeat`` holds every frame for that many extra frames on the wire, which
+    is the expensive way to stretch one and counts against the body size limit. Masks
+    are 56 bytes per frame, so even the 255 frame ceiling stays far below it.
     """
     frames = _stretch(
         [mask_plane(frame, led_count=led_count) for frame in _mask_frames(masks)],
@@ -557,7 +593,10 @@ def mask_command(
     )
     planes = frames
     packet = effect_packet(
-        mask_container(planes), colors=colors, led_count=led_count, repeat=repeat
+        mask_container(planes, frame_hold=frame_hold),
+        colors=colors,
+        led_count=led_count,
+        repeat=repeat,
     )
     return _check_body(
         (COMMAND_COLOR if setdata else COMMAND_EFFECT) + _json_bytes(packet)

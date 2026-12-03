@@ -66,12 +66,12 @@ COLOR_ROWS = (0, 1, 2)
 #: ``myCompress``: ``[0x00, len>>16, len>>8, len]`` + zlib(payload). The device
 #: inflates *any* body whose first byte is ``0x00``, not just ``/ota`` uploads.
 FRAME_TYPE_COMPRESSED = 0
-#: 1-bit planes: ``[1, frameCount, 2]`` then ``frameCount`` x ``ceil(w*h/8)`` bytes.
-#: This is what every bundled example effect uses (masks + colour slots).
+#: 1-bit planes: ``[1, frameCount, hold]`` then ``frameCount`` x ``ceil(w*h/8)``
+#: bytes. This is what every bundled example effect uses (masks + colour slots).
 FRAME_TYPE_MASK = 1
 #: Graffiti canvas: ``[3, step0, step1, step2]`` then the canvas cells.
 FRAME_TYPE_CANVAS = 3
-#: Full colour: ``[5, frameCount, 2]`` then ``frameCount`` x ``w*h*3`` RGB24 bytes.
+#: Full colour: ``[5, frameCount, hold]`` then ``frameCount`` x ``w*h*3`` RGB24 bytes.
 FRAME_TYPE_RGB = 5
 
 #: First byte of a compressed body. Command strings start with ``/``, so there is
@@ -91,11 +91,26 @@ DEFAULT_LED_COUNT = 441
 #: The firmware ignores it (verified: ``ns`` of 5000 played at the same speed).
 DEFAULT_FRAME_DELAY_MS = 300
 
-#: Interval the firmware actually uses between frames, in ms. Measured on a CL441
+#: Value the app writes into the third header byte of most containers (25 of the 90
+#: vendor effects; the rest use 4, 100, 1 or 0). The device's own pacing field, so a
+#: container is ``[type, frameCount, hold]`` (``docs/TIMING.md``).
+DEFAULT_FRAME_HOLD = 2
+
+#: Milliseconds each unit of the frame-hold byte adds to the interval between frames:
+#: ``frame interval ≈ FRAME_TICK_MS * hold``. Measured on a CL441 (fw 2.1.13) by
+#: timing whole loops at holds 2, 4 and 8 across both container types: ~52, ~92-98 and
+#: ~185-195 ms, linear over 2..8 with no clamping. Human blink counting puts the
+#: constant at ~±10 %, so 22.5 ms is within error; the byte is passed through
+#: verbatim, so the exact tick only matters to a caller reasoning about duration.
+FRAME_TICK_MS = 23
+
+#: Interval between frames at the default hold, in ms. Measured on a CL441
 #: (fw 2.1.13): a 44 frame RGB24 loop takes about two seconds and a 21 frame mask
-#: sweep about one, so ~45 ms per frame for both container types. Neither ``ns`` nor
-#: ``dl`` changes it; repeat each frame to hold it longer, which costs frame budget
-#: (see :data:`MAX_BODY_BYTES`).
+#: sweep about one, so ~45 ms per frame for both container types. It is **not** a
+#: fixed rate: the container's third byte scales it, see :data:`FRAME_TICK_MS` and
+#: ``DEFAULT_FRAME_HOLD``. Neither ``ns`` nor ``dl`` changes it; raise the hold to slow
+#: an effect down without spending frame budget, or repeat each frame (which does cost
+#: budget, see :data:`MAX_BODY_BYTES`).
 FRAME_INTERVAL_MS = 45
 
 #: Largest ``POST /kbd`` body the device applies. A bigger body is answered with
