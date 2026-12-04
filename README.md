@@ -81,6 +81,7 @@ Home Assistant libraries. `FindPopDevice` creates and exposes its `connection`.
 | `async_send_playlist(entry)` | `/setp?<json>` | One playlist entry (the playlist lives in the app). |
 | `async_set_masks(masks, *, colors=, frame_repeat=, frame_hold=, repeat=, power_on=)` | `/setD?<json>` | LED indices per frame, packed LSB first. **Verified** |
 | `async_set_pixels(rgb_or_frames, *, frame_index=, frame_delay_ms=, frame_repeat=, frame_hold=, repeat=, setdata=, power_on=)` | `/setD?<json>` (or `/setdata?`) | Type 5 RGB24 frames. **Verified** |
+| `async_set_layers(containers, *, colors=, template=, repeat=, color_slots=, setdata=, power_on=)` | `/setD?<json>` | A stack of pre-built containers, one colour program each. **Verified** |
 | `async_show_demo(bool)` | `/showon?` / `/showoff?` | Demo overlay. |
 | `async_configure_wifi(ssid, password)` | `/configwifi?<json>` | Wi-Fi provisioning. |
 
@@ -156,6 +157,25 @@ commands.compress(body)  # [0x00, len…] + zlib; the device inflates it
 commands.maybe_compress(body)  # the app's rule: keep it only when shorter
 ```
 
+### Layers
+
+An app effect is usually a **stack**: Wreath is a green ring plus a red bow, Lollipop a
+candy plus a stick, the US flag three colour layers. ``c`` is then an *array* with one
+colour program per layer and ``a`` an array of frame containers — exactly what the app
+sends — and the device draws them together:
+
+```python
+ring = commands.mask_container(ring_planes, frame_hold=2)
+bow = commands.mask_container(bow_planes, frame_hold=2)
+await device.async_set_layers(
+    [ring, bow], colors=[], template=[ring_program, bow_program]
+)
+```
+
+Verified on fw 2.1.13: one container paints the ring only, the stack paints the ring
+and the bow. ``colors=[]`` is the effect's own-programme case — a slot list overrides
+the programmes, and one all-panel white slot plays such an effect white.
+
 The byte-level frame notes (containers, `mer`, `d`, the LSB-first mask rule) live in
 the reverse-engineering repo as `findpop-rea/docs/FRAMES.md` §8; this README is the
 summary of what was verified on hardware.
@@ -164,7 +184,7 @@ summary of what was verified on hardware.
 `mer = [w, h, 1, startX, startY, 0, ledCount, 0]`, `d = (frameIndex << 8) | (nd & 0xff)`.
 `/setD?` and `/setdata?` are byte-identical bodies — the app picks between them with
 a boolean (`setdata=True` here). Bodies over 200 KiB never reach the device:
-`pixels_command` and `mask_command` raise `ValueError` first.
+`pixels_command`, `mask_command` and `layers_command` raise `ValueError` first.
 
 ### Streaming your own frames
 

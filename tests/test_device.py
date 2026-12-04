@@ -8,7 +8,7 @@ import json
 import pytest
 
 from aiofindpop import FindPopDevice, FindPopProtocolError, commands
-from aiofindpop.const import COLOR_TEMPLATE
+from aiofindpop.const import COLOR_TEMPLATE, DEVICE_TEMPLATE_MAGIC
 
 from .conftest import FakeDevice
 
@@ -216,3 +216,32 @@ async def test_configure_wifi(device: FindPopDevice, fake_device: FakeDevice) ->
 async def test_is_on_before_update(device: FindPopDevice) -> None:
     """`is_on` is unknown until the first snapshot arrives."""
     assert device.is_on is None
+
+
+async def test_set_layers(device: FindPopDevice, fake_device: FakeDevice) -> None:
+    """Every layer container goes into one `a` array with its own program in `c`."""
+    ring = commands.mask_container([commands.mask_plane(range(21))])
+    bow = commands.mask_container([commands.mask_plane(range(42, 63))])
+    first = base64.b64encode(DEVICE_TEMPLATE_MAGIC + b"ring").decode()
+    second = base64.b64encode(DEVICE_TEMPLATE_MAGIC + b"bow").decode()
+
+    await device.async_set_layers([ring, bow], colors=[], template=[first, second])
+
+    payload = json.loads(fake_device.commands[0][len(b"/setD?") :])
+    assert payload["a"] == [
+        base64.b64encode(ring).decode(),
+        base64.b64encode(bow).decode(),
+    ]
+    assert payload["c"] == [first, second]
+    assert payload["e"] == {"c": []}  # the effect's own programs paint
+    assert fake_device.commands[1] == b"/lightp?\x01"
+
+
+async def test_set_layers_can_skip_power(
+    device: FindPopDevice, fake_device: FakeDevice
+) -> None:
+    """`power_on=False` leaves the strip alone, e.g. when it is already lit."""
+    await device.async_set_layers(
+        [commands.mask_container([commands.mask_plane([0])])], power_on=False
+    )
+    assert len(fake_device.commands) == 1

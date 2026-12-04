@@ -428,3 +428,75 @@ def test_mask_and_pixels_commands_forward_the_template() -> None:
     pixel_body = commands.pixels_command(bytes(441 * 3), template=bundle)
     for body in (mask_body, pixel_body):
         assert json.loads(body[len(b"/setD?") :])["c"] == bundle
+
+
+def test_effect_packet_carries_one_container_per_layer() -> None:
+    """The app sends `a` as an array; a layered effect needs every container."""
+    ring = commands.mask_container([commands.mask_plane(range(21))])
+    bow = commands.mask_container([commands.mask_plane(range(42, 63))])
+    packet = commands.effect_packet([ring, bow])
+    assert packet["a"] == [
+        base64.b64encode(ring).decode(),
+        base64.b64encode(bow).decode(),
+    ]
+    assert packet["nd"] == 1
+
+
+def test_effect_packet_reads_nd_from_the_first_container() -> None:
+    """`nd`/`d` describe the packet, so the first layer's frame count is used."""
+    first = commands.mask_container(
+        [commands.mask_plane([0]), commands.mask_plane([1])]
+    )
+    second = commands.mask_container([commands.mask_plane([2])])
+    packet = commands.effect_packet([first, second])
+    assert packet["nd"] == 2
+    assert packet["d"] & 0xFF == 2
+
+
+def test_effect_packet_rejects_no_containers() -> None:
+    """An empty layer list would be an empty packet."""
+    with pytest.raises(ValueError, match="container"):
+        commands.effect_packet([])
+
+
+def test_templates_accept_one_per_layer() -> None:
+    """`c` is a bare string for one program and an array for a stack of layers."""
+    first = base64.b64encode(DEVICE_TEMPLATE_MAGIC + b"one").decode()
+    second = base64.b64encode(DEVICE_TEMPLATE_MAGIC + b"two").decode()
+    assert commands.effect_packet(bytes([1, 1, 2]), template=first)["c"] == first
+    layered = commands.effect_packet(bytes([1, 1, 2]), template=[first, second])
+    assert layered["c"] == [first, second]
+
+
+def test_templates_reject_an_empty_stack() -> None:
+    """A layer stack without a program is a caller bug, not a silent default."""
+    with pytest.raises(ValueError, match="template"):
+        commands.effect_packet(bytes([1, 1, 2]), template=[])
+
+
+def test_templates_validate_every_program() -> None:
+    """A slot list is not a program: the magic header is checked per layer."""
+    good = base64.b64encode(DEVICE_TEMPLATE_MAGIC + b"ok").decode()
+    junk = base64.b64encode(b"junk").decode()
+    with pytest.raises(ValueError, match="magic"):
+        commands.effect_packet(bytes([1, 1, 2]), template=[good, junk])
+    with pytest.raises(ValueError, match="base64"):
+        commands.effect_packet(bytes([1, 1, 2]), template=[good, "not base64!"])
+
+
+def test_layers_command_is_an_effect_body() -> None:
+    """Layers go through the same packet shape as a single container."""
+    containers = [commands.mask_container([commands.mask_plane([0])])]
+    body = commands.layers_command(containers, colors=[])
+    assert body.startswith(b"/setD?")
+    payload = json.loads(body[len(b"/setD?") :])
+    assert payload["a"] == [base64.b64encode(containers[0]).decode()]
+    assert payload["e"] == {"c": []}
+
+
+def test_layers_command_can_target_setdata_and_skip_slots() -> None:
+    """`/setdata?` is cosmetic, and RGB24 layers carry their own colour."""
+    containers = [commands.rgb_container([bytes(441 * 3)])]
+    body = commands.layers_command(containers, color_slots=False, setdata=True)
+    assert body.startswith(b"/setdata?")
+    assert "e" not in json.loads(body[len(b"/setdata?") :])

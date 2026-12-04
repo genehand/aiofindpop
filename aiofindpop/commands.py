@@ -313,27 +313,41 @@ def _frame_hold(hold: int) -> int:
     return value
 
 
-def _template(template: str | None) -> str:
-    """Return the device-side template to send, or the default colour one.
+def _template(blob: str) -> str:
+    """Validate one device-side template blob and return it unchanged."""
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except (binascii.Error, ValueError) as err:
+        raise ValueError(f"Template is not base64: {blob[:16]!r}") from err
+    if not raw.startswith(DEVICE_TEMPLATE_MAGIC):
+        raise ValueError(
+            "Template does not start with the device template magic "
+            f"{DEVICE_TEMPLATE_MAGIC!r}: got {raw[:4].hex()}"
+        )
+    return blob
+
+
+def _templates(template: str | Sequence[str] | None) -> str | list[str]:
+    """Return the ``c`` payload: one device-side program, or one per layer.
 
     ``c`` carries a program the device runs itself: the shipped
     :data:`~aiofindpop.const.COLOR_TEMPLATE` paints a slot one colour, while the
     vendor's bundled effects carry their own template and get an animated colour
     out of it. Both decode to the :data:`~aiofindpop.const.DEVICE_TEMPLATE_MAGIC`
     header, which is what makes them work where a slot list does not.
+
+    A bundled effect is a stack of layers and the app sends ``c`` as an *array* with
+    one program per layer, so a sequence is accepted and passed through as an array.
+    A single program stays a bare string, the shape the colour path sends.
     """
     if template is None:
         return COLOR_TEMPLATE
-    try:
-        raw = base64.b64decode(template, validate=True)
-    except (binascii.Error, ValueError) as err:
-        raise ValueError(f"Template is not base64: {template[:16]!r}") from err
-    if not raw.startswith(DEVICE_TEMPLATE_MAGIC):
-        raise ValueError(
-            "Template does not start with the device template magic "
-            f"{DEVICE_TEMPLATE_MAGIC!r}: got {raw[:4].hex()}"
-        )
-    return template
+    if isinstance(template, str):
+        return _template(template)
+    programs = [_template(program) for program in template]
+    if not programs:
+        raise ValueError("At least one template is required")
+    return programs
 
 
 def mask_container(
@@ -417,10 +431,10 @@ def canvas_container(steps: Sequence[int], cells: bytes) -> bytes:
 
 
 def effect_packet(
-    frame: bytes,
+    frame: bytes | Sequence[bytes],
     *,
     colors: Any = None,
-    template: str | None = None,
+    template: str | Sequence[str] | None = None,
     width: int = PANEL_WIDTH,
     height: int = PANEL_HEIGHT,
     led_count: int = DEFAULT_LED_COUNT,
@@ -436,19 +450,25 @@ def effect_packet(
     """Build the packet the app's ``getSendParams`` produces (``FRAMES.md`` §4).
 
     ``frame`` is one container (:func:`rgb_container`, :func:`mask_container` or
-    :func:`canvas_container`) and ``a`` carries it as a single element, which is what
-    one device with one layout needs. ``nd`` is read back out of the container header
-    and ``d`` packs it with the frame index as ``(frame_index << 8) | (nd & 0xff)``;
-    ``mer`` is ``[width, height, 1, start_x, start_y, 0, led_count, 0]``.
+    :func:`canvas_container`) or a sequence of them, one per **layer**. ``a`` carries
+    them in order. A bundled effect is usually a stack: Wreath is a green ring plus a
+    red bow, Lollipop a candy plus a stick, and the app draws every layer at once from
+    one packet. ``nd`` is read back out of the first container header and ``d`` packs
+    it with the frame index as ``(frame_index << 8) | (nd & 0xff)``; ``mer`` is
+    ``[width, height, 1, start_x, start_y, 0, led_count, 0]``.
 
-    ``c`` is always the opaque :data:`~aiofindpop.const.COLOR_TEMPLATE` blob, which is
-    the shape the colour path uses and, as verified on fw 2.1.13, the **only** shape in
+    ``c`` is the device-side colour program(s): one per layer when the effect has its
+    own, otherwise the flat :data:`~aiofindpop.const.COLOR_TEMPLATE` blob. That is the
+    shape the colour path uses and, as verified on fw 2.1.13, the **only** shape in
     which frames render: with a slot list in ``c`` the device accepts the packet and
     paints nothing. ``color_slots`` adds the ``e`` wrapper that carries ``colors``.
 
-    Slots are only needed by mask effects, which are on/off and take their colour from
-    a slot. RGB24 frames carry their own colour, so they leave ``e`` out: a slot colour
-    can race the frames and leave the panel in the colour path instead.
+    Slots are only needed by mask frames that have no program of their own, which is
+    what :data:`~aiofindpop.const.COLOR_TEMPLATE` paints. A bundled effect carries its
+    own program and is sent with an *empty* slot list instead, because a slot list
+    overrides the program and one all-panel white slot plays the effect white. RGB24
+    frames carry their own colour, so they leave ``e`` out entirely: a slot colour can
+    race the frames and leave the panel in the colour path instead.
 
     A slot's row list has to cover the whole panel (``[0, 1, 2]``, the
     :data:`~aiofindpop.const.COLOR_ROWS` the colour path uses) for the named colour to
@@ -460,13 +480,21 @@ def effect_packet(
     carrying ``dl`` was accepted and then ignored; frames advance on their own, so a
     plain packet with ``nd`` frames already loops.
     """
+    containers = (
+        [bytes(frame)]
+        if isinstance(frame, (bytes, bytearray, memoryview))
+        else [bytes(item) for item in frame]
+    )
+    if not containers:
+        raise ValueError("At least one frame container is required")
+    first = containers[0]
     nd = 1
-    if len(frame) >= 2 and frame[0] in (FRAME_TYPE_MASK, FRAME_TYPE_RGB):
-        nd = max(1, frame[1])
+    if len(first) >= 2 and first[0] in (FRAME_TYPE_MASK, FRAME_TYPE_RGB):
+        nd = max(1, first[1])
     slots = _default_slots() if colors is None else colors
     packet: dict[str, Any] = {
-        "c": _template(template),
-        "a": [base64.b64encode(frame).decode("ascii")],
+        "c": _templates(template),
+        "a": [base64.b64encode(item).decode("ascii") for item in containers],
         "mer": [
             int(width),
             int(height),
@@ -489,6 +517,58 @@ def effect_packet(
     return packet
 
 
+def layers_command(
+    containers: Sequence[bytes],
+    *,
+    colors: Any = None,
+    template: str | Sequence[str] | None = None,
+    width: int = PANEL_WIDTH,
+    height: int = PANEL_HEIGHT,
+    led_count: int = DEFAULT_LED_COUNT,
+    start_x: int = 0,
+    start_y: int = 0,
+    frame_index: int = 0,
+    frame_delay_ms: int = DEFAULT_FRAME_DELAY_MS,
+    repeat: bool = False,
+    color_slots: bool = True,
+    setdata: bool = False,
+) -> bytes:
+    """Build a layered effect command from finished frame containers.
+
+    ``containers`` are already-packed frames (:func:`mask_container`,
+    :func:`rgb_container`), one per layer. Each layer keeps its own pacing byte, which
+    is what the vendor's effects do -- all layers of an effect share a hold, but it is
+    the layer's container that carries it.
+
+    ``template`` is the effect's colour program, or one per layer: the app sends ``c``
+    as an array with a program per layer and the device draws them together. Verified
+    on fw 2.1.13 with Wreath (ring + bow): one container shows only the ring, both
+    containers and both programs show the ring and its bow.
+
+    This is the general form of :func:`mask_command` and :func:`pixels_command`, for
+    callers that model an effect as layers; those two stay the shortcuts for one
+    layer. A body over :data:`~aiofindpop.const.MAX_BODY_BYTES` raises here rather
+    than being accepted and ignored by the device.
+    """
+    packet = effect_packet(
+        list(containers),
+        colors=colors,
+        template=template,
+        width=width,
+        height=height,
+        led_count=led_count,
+        start_x=start_x,
+        start_y=start_y,
+        frame_index=frame_index,
+        frame_delay_ms=frame_delay_ms,
+        repeat=repeat,
+        color_slots=color_slots,
+    )
+    return _check_body(
+        (COMMAND_COLOR if setdata else COMMAND_EFFECT) + _json_bytes(packet)
+    )
+
+
 def pixels_command(
     rgb: bytes | bytearray | memoryview | Sequence[bytes],
     *,
@@ -501,7 +581,7 @@ def pixels_command(
     frame_hold: int = DEFAULT_FRAME_HOLD,
     repeat: bool = False,
     setdata: bool = False,
-    template: str | None = None,
+    template: str | Sequence[str] | None = None,
 ) -> bytes:
     """Build a per-pixel frame command (``/setD?``).
 
@@ -595,7 +675,7 @@ def mask_command(
     frame_hold: int = DEFAULT_FRAME_HOLD,
     repeat: bool = False,
     setdata: bool = False,
-    template: str | None = None,
+    template: str | Sequence[str] | None = None,
 ) -> bytes:
     """Build a 1-bit mask effect command, the cheap way to drive the panel.
 
@@ -604,6 +684,13 @@ def mask_command(
     :func:`mask_plane`, which is LSB first because that is what the firmware reads,
     and the device takes the colour from the ``colors`` slot list rather than from
     the frames.
+
+    ``colors`` is not a neutral default once ``template`` is given. The vendor's
+    bundled effects carry their own colour program and are sent with an *empty* slot
+    list (``colors=[]``, which is the ``{"c": []}`` the app itself puts in ``e``), so
+    the program's palette paints; a slot list overrides it, and one all-panel white
+    slot plays such an effect white. Leave ``colors`` at ``None`` only when ``template``
+    is ``None`` too: the flat template paints whatever single colour the slot names.
 
     A single frame is a still image; several frames loop on their own, so an
     animation is one command. Verified on fw 2.1.13: two frames alternating the top

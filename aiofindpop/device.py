@@ -200,7 +200,7 @@ class FindPopDevice:
         frame_hold: int = DEFAULT_FRAME_HOLD,
         repeat: bool = False,
         setdata: bool = False,
-        template: str | None = None,
+        template: str | Sequence[str] | None = None,
         power_on: bool = True,
     ) -> None:
         """Push raw RGB24 pixel frames.
@@ -247,7 +247,7 @@ class FindPopDevice:
         frame_repeat: int = 1,
         frame_hold: int = DEFAULT_FRAME_HOLD,
         repeat: bool = False,
-        template: str | None = None,
+        template: str | Sequence[str] | None = None,
         power_on: bool = True,
     ) -> None:
         """Light a set of LEDs, or animate several sets, from 1-bit masks.
@@ -279,6 +279,53 @@ class FindPopDevice:
                 frame_hold=frame_hold,
                 repeat=repeat,
                 template=template,
+            )
+        )
+        if power_on:
+            await self.async_turn_on()
+
+    async def async_set_layers(
+        self,
+        containers: Sequence[bytes],
+        *,
+        colors: Any = None,
+        template: str | Sequence[str] | None = None,
+        repeat: bool = False,
+        color_slots: bool = True,
+        setdata: bool = False,
+        power_on: bool = True,
+    ) -> None:
+        """Draw a stack of layers, one frame container each.
+
+        The app's bundled effects are stacks: Wreath is a green ring layer and a red
+        bow layer, and both are pushed in one packet with one colour program per
+        layer. Build the containers with :func:`~aiofindpop.commands.mask_container`
+        or :func:`~aiofindpop.commands.rgb_container`, each with its own ``frame_hold``
+        and its own frame count, then pass them here in drawing order with the
+        ``template`` programs -- a sequence, one per layer, which the device receives
+        as the ``c`` array the app sends.
+
+        Verified on fw 2.1.13 with Wreath: one container paints the ring, the full
+        stack paints the ring and its bow.
+
+        ``color_slots=False`` is for RGB24 layers, which carry their own colour; mask
+        layers of a bundled effect pass ``colors=[]`` so the effect's own programs paint
+        instead of a slot. ``power_on`` re-asserts power afterwards, since a frame
+        command does not switch the strip on by itself.
+
+        Raises:
+            ValueError: If ``containers`` is empty, a template is not a device program,
+                or the body would exceed
+                :data:`~aiofindpop.const.MAX_BODY_BYTES`.
+        """
+        await self.connection.async_execute(
+            commands.layers_command(
+                containers,
+                colors=colors,
+                template=template,
+                repeat=repeat,
+                color_slots=color_slots,
+                setdata=setdata,
             )
         )
         if power_on:
